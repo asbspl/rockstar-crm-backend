@@ -48,6 +48,10 @@ const COLUMNS = `
     dealer_registration_document_path,
     visiting_card_front,
     visiting_card_back_path AS visiting_card_back,
+    udyam_certificate_path,
+    client_photo_path,
+    shop_act_license_path,
+    electricity_bill_path,
     created_at,
     updated_at
 `;
@@ -61,6 +65,10 @@ const FILE_FIELDS = [
     "dealer_registration_document_path",
     "visiting_card_front",
     "visiting_card_back_path",
+    "udyam_certificate_path",
+    "client_photo_path",
+    "shop_act_license_path",
+    "electricity_bill_path",
 ];
 
 
@@ -222,8 +230,21 @@ function normalize(body) {
         visiting_card_back_path: valueOrNull(
             body.visiting_card_back_path ?? body.visiting_card_back
         ),
+                udyam_certificate_path: valueOrNull(
+            body.udyam_certificate_path
+        ),
+        client_photo_path: valueOrNull(
+            body.client_photo_path
+        ),
+        shop_act_license_path: valueOrNull(
+            body.shop_act_license_path
+        ),
+        electricity_bill_path: valueOrNull(
+            body.electricity_bill_path
+        ),
     };
 }
+
 
 function validateRequired(data) {
     const required = [
@@ -238,6 +259,8 @@ function validateRequired(data) {
         ["client_addition_date", "Client addition date"],
         ["client_gstin", "GSTIN"],
         ["contact_person", "Contact person"],
+        ["pan_number", "PAN number"],
+        ["aadhaar_number", "Aadhaar number"],
     ];
 
     for (const [key, label] of required) {
@@ -247,32 +270,37 @@ function validateRequired(data) {
     }
 
     if (!/^[A-Z0-9]{15}$/i.test(data.client_gstin)) {
-        throw createError("GSTIN must contain 15 alphanumeric characters.");
-    }
-
-    if (!/^\d{10}$/.test(data.pan_number || "")) {
-        // PAN is validated separately below using its proper format.
-        if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(data.pan_number || "")) {
-            throw createError("Enter a valid PAN number.");
-        }
-    }
-
-    if (!/^\d{12}$/.test(data.aadhaar_number || "")) {
-        throw createError("Aadhaar number must contain 12 digits.");
-    }
-    if (
-        !data.gst_document_path ||
-        !data.pan_document_path ||
-        !data.aadhaar_document_path ||
-        !data.dealer_registration_document_path ||
-        !data.visiting_card_front ||
-        !data.visiting_card_back_path
-    ) {
         throw createError(
-            "GST, PAN, Aadhaar, dealer registration, visiting card front, and visiting card back files are required."
+            "GSTIN must contain 15 alphanumeric characters."
         );
     }
+
+    if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(data.pan_number)) {
+        throw createError("Enter a valid PAN number.");
+    }
+
+    if (!/^\d{12}$/.test(data.aadhaar_number)) {
+        throw createError(
+            "Aadhaar number must contain 12 digits."
+        );
+    }
+
+    const requiredFiles = [
+        ["gst_document_path", "GST Document"],
+        ["pan_document_path", "PAN Card"],
+        ["aadhaar_document_path", "Aadhaar Card"],
+        ["visiting_card_front", "Visiting Card Front"],
+        ["udyam_certificate_path", "Udyam Certificate"],
+        ["shop_act_license_path", "Shop Act Licence"],
+    ];
+
+    for (const [key, label] of requiredFiles) {
+        if (!data[key]) {
+            throw createError(`${label} is required.`);
+        }
+    }
 }
+
 
 async function list({
     page = 1,
@@ -419,6 +447,14 @@ async function update(id, body) {
         visiting_card_back_path:
             current.visiting_card_back_path ??
             current.visiting_card_back,
+                    udyam_certificate_path:
+            current.udyam_certificate_path,
+        client_photo_path:
+            current.client_photo_path,
+        shop_act_license_path:
+            current.shop_act_license_path,
+        electricity_bill_path:
+            current.electricity_bill_path,
     };
 
     for (const key of FILE_FIELDS) {

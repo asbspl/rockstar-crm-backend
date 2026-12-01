@@ -40,10 +40,10 @@ const allowedMimeTypes = new Set([
 
 const upload = multer({
     storage,
-    limits: {
-        fileSize: 8 * 1024 * 1024,
-        files: 6,
-    },
+limits: {
+    fileSize: 100 * 1024 * 1024,
+    files: 10,
+},
     fileFilter: (_req, file, callback) => {
         if (!allowedMimeTypes.has(file.mimetype)) {
             return callback(
@@ -62,6 +62,10 @@ const clientUploads = upload.fields([
     { name: "dealer_registration_document", maxCount: 1 },
     { name: "visiting_card_front", maxCount: 1 },
     { name: "visiting_card_back", maxCount: 1 },
+    { name: "udyam_certificate", maxCount: 1 },
+    { name: "client_photo", maxCount: 1 },
+    { name: "shop_act_license", maxCount: 1 },
+    { name: "electricity_bill", maxCount: 1 },
 ]);
 
 // Do not expose client identity documents through a public static URL.
