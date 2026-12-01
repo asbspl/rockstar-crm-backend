@@ -20,16 +20,21 @@ function uploadedPaths(req) {
             ? `uploads/clients/${files[key][0].filename}`
             : undefined;
 
-return {
-    gst_document_path: getPath("gst_document"),
-    pan_document_path: getPath("pan_document"),
-    aadhaar_document_path: getPath("aadhaar_document"),
-    dealer_registration_document_path: getPath(
-        "dealer_registration_document"
-    ),
-    visiting_card_front: getPath("visiting_card_front"),
-    visiting_card_back_path: getPath("visiting_card_back"),
-};
+    return {
+        gst_document_path: getPath("gst_document"),
+        pan_document_path: getPath("pan_document"),
+        aadhaar_document_path: getPath("aadhaar_document"),
+        dealer_registration_document_path: getPath(
+            "dealer_registration_document"
+        ),
+        visiting_card_front: getPath("visiting_card_front"),
+        visiting_card_back_path: getPath("visiting_card_back"),
+
+        udyam_certificate_path: getPath("udyam_certificate"),
+        client_photo_path: getPath("client_photo"),
+        shop_act_license_path: getPath("shop_act_license"),
+        electricity_bill_path: getPath("electricity_bill"),
+    };
 }
 
 exports.list = async (req, res) => {
@@ -104,29 +109,6 @@ exports.update = async (req, res) => {
     }
 };
 
-exports.update = async (req, res) => {
-    try {
-        const client = await clientsService.update(req.params.id, {
-            ...req.body,
-            ...uploadedPaths(req),
-        });
-
-        if (!client) {
-            return res.status(404).json({
-                success: false,
-                message: "Client not found.",
-            });
-        }
-
-        return res.json({
-            success: true,
-            message: "Client updated successfully.",
-            data: client,
-        });
-    } catch (error) {
-        return sendError(res, error);
-    }
-};
 
 exports.updateStatus = async (req, res) => {
     try {

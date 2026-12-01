@@ -13,7 +13,7 @@ function normalizeInput(body = {}) {
         client_id: parseId(body.client_id),
         customer_id: parseId(body.customer_id),
         site_id: parseId(body.site_id),
-        location_id: parseId(body.location_id),
+        location_id: parseId(body.location_id) ?? null,
         product_id: parseId(body.product_id),
         rate:
             rawRate === "" ||
@@ -26,11 +26,10 @@ function normalizeInput(body = {}) {
 
 function validate(input) {
     const requiredIds = [
-        ["client_id", "Client"],
-        ["customer_id", "Customer"],
-        ["site_id", "Customer Site"],
-        ["location_id", "Location"],
-        ["product_id", "Product"],
+    ["client_id", "Client"],
+    ["customer_id", "Customer"],
+    ["site_id", "Customer Site"],
+    ["product_id", "Product"],
     ];
 
     for (const [field, label] of requiredIds) {
@@ -245,6 +244,51 @@ exports.remove = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Unable to delete Rate Matrix.",
+        });
+    }
+};
+
+/**
+ * GET /api/rate-matrix/lookup
+ */
+exports.lookup = async (req, res) => {
+    const input = {
+        client_id: parseId(req.query.client_id),
+        customer_id: parseId(req.query.customer_id),
+        site_id: parseId(req.query.site_id),
+        location_id: parseId(req.query.location_id) ?? null,
+        product_id: parseId(req.query.product_id),
+    };
+
+    const requiredIds = [
+        ["client_id", "Client"],
+        ["customer_id", "Customer"],
+        ["site_id", "Customer Site"],
+        ["product_id", "Product"],
+    ];
+
+    for (const [field, label] of requiredIds) {
+        if (input[field] === null) {
+            return res.status(400).json({
+                success: false,
+                message: `Please select a valid ${label}.`,
+            });
+        }
+    }
+
+    try {
+        const rateMatrix = await RateMatrix.lookup(input);
+
+        return res.json({
+            success: true,
+            data: rateMatrix,
+        });
+    } catch (error) {
+        console.error("Rate Matrix lookup error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to lookup Rate Matrix.",
         });
     }
 };

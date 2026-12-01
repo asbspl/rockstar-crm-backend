@@ -1122,7 +1122,12 @@ async function saveDispatch(id, input) {
         }
 
         const dispatch_date = dateValue(input.dispatch_date, "Dispatch Date");
-        const driver_id = positiveId(input.driver_id, "Driver");
+        const driver_id =
+    input.driver_id === null ||
+    input.driver_id === undefined ||
+    input.driver_id === ""
+        ? null
+        : positiveId(input.driver_id, "Driver");
         const driver_name = textValue(input.driver_name, "Driver Name", 250, true);
         const vehicle_no = textValue(input.vehicle_no, "Vehicle Number", 100, true);
         const vehicle_type = textValue(input.vehicle_type, "Vehicle Type", 80, true);
