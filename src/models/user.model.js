@@ -312,6 +312,7 @@ async function getUserProfile(userId) {
   const result = await pool.query(
     `SELECT
        u.id,
+       u.employee_id,
        u.email,
        u.full_name,
        u.status,
@@ -370,7 +371,7 @@ async function getUserProfile(userId) {
      WHERE u.id = $1
        AND u.is_deleted = FALSE
      GROUP BY
-       u.id, u.email, u.full_name, u.status, u.account_status,
+       u.id, u.employee_id, u.email, u.full_name, u.status, u.account_status,
        u.phone, u.last_login_at, u.created_at, u.updated_at`,
     [userId]
   );
@@ -753,6 +754,7 @@ async function listUsers() {
   const result = await pool.query(
     `SELECT
        u.id,
+       u.employee_id,
        u.email,
        u.full_name,
        u.status,
@@ -809,11 +811,24 @@ async function listUsers() {
       AND r.is_active = TRUE
      WHERE u.is_deleted = FALSE
      GROUP BY
-       u.id, u.email, u.full_name, u.status, u.account_status,
+       u.id, u.employee_id, u.email, u.full_name, u.status, u.account_status,
        u.created_at, u.updated_at
      ORDER BY u.created_at DESC`
   );
 
+  return result.rows;
+}
+
+async function getEmployeeOptions() {
+  const result = await pool.query(
+    `SELECT e.id, e.employee_name, e.employee_code, e.status,
+            u.id AS linked_user_id
+     FROM public.employees e
+     LEFT JOIN public.users u
+       ON u.employee_id = e.id
+      AND u.is_deleted = FALSE
+     ORDER BY e.employee_name, e.id`
+  );
   return result.rows;
 }
 
@@ -845,6 +860,7 @@ async function updateUser(userId, changes) {
     "account_status",
     "phone",
     "is_deleted",
+    "employee_id",
   ]);
 
   const updates = [];
@@ -873,7 +889,7 @@ async function updateUser(userId, changes) {
          updated_at = NOW()
      WHERE id = $${values.length}
      RETURNING
-       id, email, full_name, status, account_status,
+       id, employee_id, email, full_name, status, account_status,
        created_at, updated_at`,
     values
   );
@@ -1248,6 +1264,7 @@ module.exports = {
   getRegistrationStatus,
   touchLastLogin,
   listUsers,
+  getEmployeeOptions,
   createUser,
   updateUser,
 

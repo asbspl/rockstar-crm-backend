@@ -20,16 +20,30 @@ function isAdminView(req) {
 }
 
 async function resolveEmployeeForUser(req) {
+  const userId = req.auth?.userId;
+  if (!userId) {
+    throw new ApiError(403, "No authenticated user is available for employee resolution.");
+  }
+
   const result = await pool.query(
     `SELECT e.*
      FROM public.users u
-     LEFT JOIN public.employees e
-       ON e.id = u.employee_id
-       OR (u.employee_id IS NULL AND LOWER(e.email) = LOWER(u.email))
+     JOIN public.employees e ON e.id = u.employee_id
      WHERE u.id = $1
-     ORDER BY (e.id IS NOT NULL) DESC
+     UNION ALL
+     SELECT e.*
+     FROM public.users u
+     JOIN public.employees e
+       ON LOWER(BTRIM(e.email)) = LOWER(BTRIM(u.email))
+     WHERE u.id = $1
+       AND u.employee_id IS NULL
+       AND (
+         SELECT COUNT(*)
+         FROM public.employees matched
+         WHERE LOWER(BTRIM(matched.email)) = LOWER(BTRIM(u.email))
+       ) = 1
      LIMIT 1`,
-    [Number(req.auth.userId)]
+    [userId]
   );
 
   if (!result.rows[0]?.id) {
@@ -52,13 +66,22 @@ async function expireSessions() {
 
   await pool.query(
     `UPDATE public.field_tracking_stops s
-     SET ended_at = COALESCE(s.ended_at, NOW()),
-         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - s.started_at))::int),
+     SET ended_at = COALESCE(s.ended_at, p.captured_at),
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (p.captured_at - s.started_at))::int),
+         stop_status = CASE WHEN EXTRACT(EPOCH FROM (p.captured_at - s.started_at)) >= $1 THEN 'confirmed' ELSE 'candidate' END,
+         stop_date = COALESCE(s.stop_date, (s.started_at AT TIME ZONE 'UTC')::date),
          updated_at = NOW()
      FROM public.field_tracking_sessions t
+     LEFT JOIN LATERAL (
+       SELECT captured_at FROM public.field_tracking_points
+       WHERE session_id = t.id
+       ORDER BY captured_at DESC LIMIT 1
+     ) p ON TRUE
      WHERE s.session_id = t.id
        AND t.status = 'expired'
-       AND s.ended_at IS NULL`
+       AND s.ended_at IS NULL
+       AND p.captured_at IS NOT NULL`,
+    [STOP_MINIMUM_SECONDS]
   );
   await pool.query(
     `DELETE FROM public.field_tracking_stops
@@ -174,9 +197,9 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
     // the configured dwell duration is reached.
     await pool.query(
       `INSERT INTO public.field_tracking_stops
-       (employee_id, session_id, latitude, longitude, accuracy_meters, started_at)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [employeeId, sessionId, latitude, longitude, null, capturedAt]
+       (employee_id, session_id, latitude, longitude, accuracy_meters, started_at, stop_date, stop_status)
+       VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'UTC')::date, 'candidate')`,
+      [employeeId, sessionId, latitude, longitude, accuracy, capturedAt]
     );
     return;
   }
@@ -194,6 +217,8 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
       await pool.query(
         `UPDATE public.field_tracking_stops
          SET duration_seconds = $2,
+             stop_status = 'confirmed',
+             stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
              updated_at = NOW()
          WHERE id = $1`,
         [stop.id, elapsedSeconds]
@@ -240,18 +265,9 @@ async function getStatus(req) {
 }
 
 async function startSession(req) {
-  console.log("[FT START] Resolving employee");
-
   const employee = await resolveEmployeeForUser(req);
 
-  console.log("[FT START] Employee resolved:", employee.id);
-  console.log("[FT START] Expiring old sessions");
-
   await expireSessions();
-
-  console.log("[FT START] Expiry cleanup completed");
-
-  // Existing remaining code as it is
 
   const active = await pool.query(
     `SELECT id, started_at, expires_at
@@ -298,11 +314,32 @@ async function stopSession(req, sessionId) {
 
   await pool.query(
     `UPDATE public.field_tracking_stops
-     SET ended_at = COALESCE(ended_at, NOW()),
-         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at))::int),
+     SET ended_at = COALESCE(
+           ended_at,
+           (SELECT captured_at FROM public.field_tracking_points
+            WHERE session_id = $1 ORDER BY captured_at DESC LIMIT 1),
+           $3::timestamptz
+         ),
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (
+           COALESCE(
+             ended_at,
+             (SELECT captured_at FROM public.field_tracking_points
+              WHERE session_id = $1 ORDER BY captured_at DESC LIMIT 1),
+             $3::timestamptz
+           ) - started_at
+         ))::int),
+         stop_status = CASE WHEN EXTRACT(EPOCH FROM (
+           COALESCE(
+             ended_at,
+             (SELECT captured_at FROM public.field_tracking_points
+              WHERE session_id = $1 ORDER BY captured_at DESC LIMIT 1),
+             $3::timestamptz
+           ) - started_at
+         )) >= $4 THEN 'confirmed' ELSE 'candidate' END,
+         stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
          updated_at = NOW()
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL`,
-    [sessionId, employee.id]
+    [sessionId, employee.id, new Date().toISOString(), STOP_MINIMUM_SECONDS]
   );
   return result.rows[0];
 }
@@ -383,11 +420,11 @@ async function getHistory(req) {
   const result = await pool.query(
     `SELECT s.*,
       (SELECT COUNT(*)::int FROM public.field_tracking_points p WHERE p.session_id = s.id) AS point_count,
-      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id = s.id) AS stop_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id = s.id AND t.duration_seconds >= ${STOP_MINIMUM_SECONDS}) AS stop_count,
       (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id = s.id) AS lead_count,
       (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id = s.id AND l.status = 'converted') AS converted_lead_count
      FROM public.field_tracking_sessions s
-     WHERE ${conditions.join(" AND")}
+     WHERE ${conditions.join(" AND ")}
      ORDER BY s.started_at DESC`,
     values
   );
@@ -495,7 +532,15 @@ async function getAdminEmployees() {
      FROM public.employees e
      JOIN public.users u
        ON u.employee_id = e.id
-       OR (u.employee_id IS NULL AND LOWER(e.email) = LOWER(u.email))
+       OR (
+         u.employee_id IS NULL
+         AND LOWER(BTRIM(e.email)) = LOWER(BTRIM(u.email))
+         AND (
+           SELECT COUNT(*)
+           FROM public.employees matched
+           WHERE LOWER(BTRIM(matched.email)) = LOWER(BTRIM(u.email))
+         ) = 1
+       )
      JOIN public.permissions p
        ON p.key IN ('live_tracking.view', 'live_tracking.view_all')
       AND p.is_active = TRUE
@@ -603,7 +648,7 @@ async function getAdminHistory(req) {
   const result = await pool.query(
     `SELECT s.*, e.employee_name, e.employee_code,
       (SELECT COUNT(*)::int FROM public.field_tracking_points p WHERE p.session_id=s.id) AS point_count,
-      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id=s.id) AS stop_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id=s.id AND t.duration_seconds >= ${STOP_MINIMUM_SECONDS}) AS stop_count,
       (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id=s.id) AS lead_count,
       (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id=s.id AND l.status='converted') AS converted_lead_count
      FROM public.field_tracking_sessions s
@@ -612,7 +657,7 @@ async function getAdminHistory(req) {
      ORDER BY s.started_at DESC`,
     values
   );
-  return result.rows;
+  return await hydrateDailyStatistics(result.rows);
 }
 
 async function validateLeadPhoto(file) {
@@ -689,14 +734,56 @@ async function discardLeadPhoto(req, uploadId) {
   return { discarded: Boolean(result.rows[0]) };
 }
 
+function resolveLeadClassification(body, existingLead = null) {
+  const requestedType = String(body.lead_type ?? existingLead?.lead_type ?? "retail").trim().toLowerCase();
+  const legacyRetailType = requestedType === "dealer" || requestedType === "shop" ? requestedType : null;
+  const leadType = legacyRetailType ? "retail" : requestedType;
+  if (!["retail", "project"].includes(leadType)) {
+    throw new ApiError(400, "Lead type must be Retail or Project.");
+  }
+
+  if (leadType === "project") {
+    if (body.retail_type != null && String(body.retail_type).trim()) {
+      throw new ApiError(400, "Retail Type can only be selected for a Retail lead.");
+    }
+    return { leadType, retailType: null };
+  }
+
+  const submittedRetailType = Object.prototype.hasOwnProperty.call(body, "retail_type")
+    ? body.retail_type
+    : (existingLead?.lead_type === "retail" ? existingLead.retail_type : "");
+  const retailType = String(legacyRetailType || submittedRetailType || "").trim().toLowerCase();
+  if (!["dealer", "shop"].includes(retailType)) {
+    throw new ApiError(400, "Retail Type is required and must be Dealer or Shop.");
+  }
+  if (legacyRetailType && body.retail_type && String(body.retail_type).trim().toLowerCase() !== legacyRetailType) {
+    throw new ApiError(400, "Retail Type does not match the selected Retail lead subtype.");
+  }
+  return { leadType, retailType };
+}
+
 async function createLead(req) {
   const employee = await resolveEmployeeForUser(req);
   const coords = validateCoordinates(req.body.latitude, req.body.longitude);
-  if (!String(req.body.lead_name || "").trim()) {
-    throw new ApiError(400, "Lead name is required.");
+  const { leadType, retailType } = resolveLeadClassification(req.body);
+  const shopName = String(req.body.shop_name || "").trim();
+  const dealerName = String(req.body.dealer_name || "").trim();
+  const siteName = String(req.body.site_name || "").trim();
+  const contactPerson = String(req.body.contact_person || "").trim();
+  const designation = String(req.body.contact_person_designation || "").trim();
+  const leadName = leadType === "project" ? siteName : retailType === "dealer" ? dealerName : shopName;
+  if (leadType === "retail" && retailType === "shop" && !shopName) {
+    throw new ApiError(400, "Shop name is required for a Shop lead.");
+  }
+  if (leadType === "retail" && retailType === "dealer") {
+    if (!dealerName) throw new ApiError(400, "Dealer name is required for a Dealer lead.");
+  } else if (leadType === "project") {
+    if (!siteName) throw new ApiError(400, "Site name is required for a Project lead.");
+    if (!contactPerson) throw new ApiError(400, "Contact person is required for a Project lead.");
   }
   const uploadId = String(req.body.shop_photo_upload_id || "");
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId)) {
+  const validUploadId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId);
+  if (!validUploadId) {
     throw new ApiError(400, "Capture and upload a new shop/site photo before submitting the lead.");
   }
   const accuracy = Number(req.body.gps_accuracy_meters);
@@ -709,19 +796,22 @@ async function createLead(req) {
   try {
     await client.query("BEGIN");
     transactionOpen = true;
-    const photoResult = await client.query(
-      `SELECT upload_id, file_name
-       FROM public.field_tracking_photo_uploads
-       WHERE upload_id = $1
-         AND uploaded_by_user_id = $2
-         AND employee_id = $3
-         AND consumed_at IS NULL
-         AND expires_at > NOW()
-       FOR UPDATE`,
-      [uploadId, Number(req.auth.userId), employee.id]
-    );
-    if (!photoResult.rows[0]) {
-      throw new ApiError(400, "The captured photo is missing, expired, or already used. Capture and upload it again.");
+    let photoResult = { rows: [] };
+    if (uploadId) {
+      photoResult = await client.query(
+        `SELECT upload_id, file_name
+         FROM public.field_tracking_photo_uploads
+         WHERE upload_id = $1
+           AND uploaded_by_user_id = $2
+           AND employee_id = $3
+           AND consumed_at IS NULL
+           AND expires_at > NOW()
+         FOR UPDATE`,
+        [uploadId, Number(req.auth.userId), employee.id]
+      );
+      if (!photoResult.rows[0]) {
+        throw new ApiError(400, "The captured photo is missing, expired, or already used. Capture and upload it again.");
+      }
     }
 
   let sessionId = null;
@@ -737,30 +827,50 @@ async function createLead(req) {
   }
 
   const shortName = String(req.body.short_name || "").trim() ||
-    String(req.body.lead_name).trim().split(/\s+/).slice(0, 3).map(word => word[0]).join("").toUpperCase();
+    leadName.split(/\s+/).slice(0, 3).map(word => word[0]).join("").toUpperCase();
+  const currentBrandRate = req.body.current_brand_rate === "" || req.body.current_brand_rate == null
+    ? null
+    : Number(req.body.current_brand_rate);
+  if (currentBrandRate !== null && (!Number.isFinite(currentBrandRate) || currentBrandRate < 0)) {
+    throw new ApiError(400, "Currently used brand rate must be a valid positive amount.");
+  }
   const photoPath = `/uploads/field-tracking-private/${path.basename(photoResult.rows[0].file_name)}`;
   const result = await client.query(
     `INSERT INTO public.field_tracking_leads
      (employee_id, submitted_by_user_id, tracking_session_id, lead_name, short_name,
       contact_person, phone, email, address, latitude, longitude,
-      gps_accuracy_meters, submitted_at, shop_photo_path)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),$13)
+      gps_accuracy_meters, submitted_at, shop_photo_path, lead_type, shop_name,
+      current_brand, current_brand_rate, site_name, contact_person_designation,
+      dealer_name, dealer_capacity, group_name, retail_type)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
      RETURNING *`,
     [
       employee.id, Number(req.auth.userId), sessionId,
-      String(req.body.lead_name).trim(), shortName,
-      req.body.contact_person || null, req.body.phone || null,
+      leadName, shortName,
+      contactPerson || null, req.body.phone || null,
       req.body.email || null, req.body.address || null,
       coords.latitude, coords.longitude, accuracy,
       photoPath,
+      leadType,
+      retailType === "shop" ? shopName : null,
+      leadType === "retail" ? String(req.body.current_brand || "").trim() || null : null,
+      leadType === "retail" ? currentBrandRate : null,
+      leadType === "project" ? siteName : null,
+      leadType === "project" || Boolean(retailType) ? designation || null : null,
+      retailType === "dealer" ? dealerName : null,
+      retailType === "dealer" ? String(req.body.dealer_capacity || "").trim() || null : null,
+      leadType === "project" ? String(req.body.group_name || "").trim() || null : null,
+      retailType || null,
     ]
   );
-  await client.query(
-    `UPDATE public.field_tracking_photo_uploads
-     SET consumed_at = NOW(), lead_id = $2
-     WHERE upload_id = $1`,
-    [uploadId, result.rows[0].id]
-  );
+  if (uploadId) {
+    await client.query(
+      `UPDATE public.field_tracking_photo_uploads
+       SET consumed_at = NOW(), lead_id = $2
+       WHERE upload_id = $1`,
+      [uploadId, result.rows[0].id]
+    );
+  }
   await client.query("COMMIT");
   transactionOpen = false;
   return result.rows[0];
@@ -910,6 +1020,65 @@ async function updateLeadStatus(req, leadId) {
   return result.rows[0];
 }
 
+async function updateLead(req, leadId) {
+  const lead = await getLead(req, leadId);
+  const { leadType, retailType } = resolveLeadClassification(req.body, lead);
+  const shopName = String(req.body.shop_name ?? (lead.retail_type === "shop" ? lead.shop_name : "") ?? "").trim();
+  const dealerName = String(req.body.dealer_name ?? (lead.retail_type === "dealer" ? lead.dealer_name : "") ?? "").trim();
+  const siteName = String(req.body.site_name ?? (lead.lead_type === "project" ? lead.site_name : "") ?? "").trim();
+  const contactPerson = String(req.body.contact_person ?? lead.contact_person ?? "").trim();
+  const designation = String(req.body.contact_person_designation ?? lead.contact_person_designation ?? "").trim();
+  if (leadType === "retail" && retailType === "shop" && !shopName) {
+    throw new ApiError(400, "Shop name is required for a Shop lead.");
+  }
+  if (leadType === "retail" && retailType === "dealer" && !dealerName) {
+    throw new ApiError(400, "Dealer name is required for a Dealer lead.");
+  }
+  if (leadType === "project") {
+    if (!siteName) throw new ApiError(400, "Site name is required for a Project lead.");
+    if (!contactPerson) throw new ApiError(400, "Contact person is required for a Project lead.");
+  }
+  const leadName = leadType === "project" ? siteName : retailType === "dealer" ? dealerName : shopName;
+  const currentBrandRate = req.body.current_brand_rate === undefined
+    ? (lead.lead_type === "retail" ? lead.current_brand_rate : null)
+    : req.body.current_brand_rate;
+  const brandRate = leadType !== "project"
+    ? (currentBrandRate == null || currentBrandRate === "" ? null : Number(currentBrandRate))
+    : null;
+  if (brandRate !== null && (!Number.isFinite(brandRate) || brandRate < 0)) {
+    throw new ApiError(400, "Currently used brand rate must be a valid positive amount.");
+  }
+  const result = await pool.query(
+    `UPDATE public.field_tracking_leads
+     SET lead_name=$1, short_name=$2, contact_person=$3, phone=$4, email=$5, address=$6,
+         lead_type=$7, shop_name=$8, current_brand=$9, current_brand_rate=$10,
+         site_name=$11, contact_person_designation=$12, dealer_name=$13,
+         dealer_capacity=$14, group_name=$15, retail_type=$16, updated_at=NOW()
+     WHERE id=$17
+     RETURNING *`,
+    [
+      leadName,
+      String(req.body.short_name ?? lead.short_name ?? "").trim() || null,
+      leadType === "retail" ? null : contactPerson || null,
+      req.body.phone ?? lead.phone,
+      req.body.email ?? lead.email,
+      req.body.address ?? lead.address,
+      leadType,
+      retailType === "shop" ? shopName : null,
+      leadType === "retail" ? String(req.body.current_brand ?? (lead.lead_type === "retail" ? lead.current_brand : "") ?? "").trim() || null : null,
+      brandRate,
+      leadType === "project" ? siteName : null,
+      leadType === "project" || leadType === "retail" ? designation || null : null,
+      retailType === "dealer" ? dealerName : null,
+      retailType === "dealer" ? String(req.body.dealer_capacity ?? (lead.retail_type === "dealer" ? lead.dealer_capacity : "") ?? "").trim() || null : null,
+      leadType === "project" ? String(req.body.group_name ?? (lead.lead_type === "project" ? lead.group_name : "") ?? "").trim() || null : null,
+      retailType || null,
+      leadId,
+    ]
+  );
+  return result.rows[0];
+}
+
 async function exportReport(req) {
   const result = isAdminView(req)
     ? await getAdminHistory(req)
@@ -922,6 +1091,7 @@ async function exportReport(req) {
   const headers = [
     "employee_name", "session_id", "started_at", "ended_at", "status",
     "expires_at", "point_count", "stop_count", "lead_count", "converted_lead_count",
+    "tracking_duration_seconds", "distance_km", "stop_duration_seconds",
   ];
   const lines = [headers.join(",")];
   for (const row of result) {
@@ -948,6 +1118,7 @@ module.exports = {
   getLeadPhoto,
   getLeads,
   getLead,
+  updateLead,
   updateLeadStatus,
   exportReport,
 };

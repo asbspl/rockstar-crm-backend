@@ -54,7 +54,15 @@ function handleError(res, error) {
   if (error.statusCode) {
     return res.status(error.statusCode).json({ success: false, message: error.message });
   }
-  console.error("Field Tracking API error:", error);
+  if (process.env.NODE_ENV === "production") {
+    console.error("Field Tracking API failed", {
+      method: res.req?.method,
+      path: res.req?.originalUrl,
+      code: error.code || "unknown",
+    });
+  } else {
+    console.error("Field Tracking API error:", error.stack || error);
+  }
   return res.status(500).json({ success: false, message: "An internal server error occurred." });
 }
 
@@ -197,6 +205,13 @@ router.patch("/leads/:leadId/status",
   authorizePermission("live_tracking.leads.view"),
   async (req, res) => {
     try { send(res, await fieldTracking.updateLeadStatus(req, Number(req.params.leadId)), "Lead status updated."); }
+    catch (error) { handleError(res, error); }
+  });
+
+router.patch("/leads/:leadId",
+  authorizePermission("live_tracking.leads.view"),
+  async (req, res) => {
+    try { send(res, await fieldTracking.updateLead(req, Number(req.params.leadId)), "Lead updated."); }
     catch (error) { handleError(res, error); }
   });
 

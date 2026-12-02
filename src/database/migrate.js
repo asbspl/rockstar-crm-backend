@@ -65,6 +65,24 @@ const fieldTrackingExpiryMigrationPath = path.join(
   "0022_field_tracking_session_expiry_10_hours.sql"
 );
 
+const fieldTrackingLeadStopMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0023_field_tracking_leads_and_stops.sql"
+);
+
+const fieldTrackingLeadTypesMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0024_field_tracking_lead_types.sql"
+);
+
+const fieldTrackingRetailSubtypesMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0025_field_tracking_retail_subtypes.sql"
+);
+
 const expectedColumns = {
   id: {
     type: "bigint",
@@ -507,6 +525,9 @@ async function runMigration() {
       await client.query(readMigration(fieldTrackingMigrationPath));
       await client.query(readMigration(fieldTrackingPhotoMigrationPath));
       await client.query(readMigration(fieldTrackingExpiryMigrationPath));
+      await client.query(readMigration(fieldTrackingLeadStopMigrationPath));
+      await client.query(readMigration(fieldTrackingLeadTypesMigrationPath));
+      await client.query(readMigration(fieldTrackingRetailSubtypesMigrationPath));
 
       await client.query("COMMIT");
 
@@ -628,6 +649,9 @@ async function runFieldTrackingMigration() {
     await client.query(readMigration(fieldTrackingMigrationPath));
     await client.query(readMigration(fieldTrackingPhotoMigrationPath));
     await client.query(readMigration(fieldTrackingExpiryMigrationPath));
+    await client.query(readMigration(fieldTrackingLeadStopMigrationPath));
+    await client.query(readMigration(fieldTrackingLeadTypesMigrationPath));
+    await client.query(readMigration(fieldTrackingRetailSubtypesMigrationPath));
     await client.query("COMMIT");
     console.log("Field tracking migration applied successfully.");
   } catch (error) {
