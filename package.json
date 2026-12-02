@@ -11,6 +11,7 @@
     "migration": "node src/database/migrate.js",
     "migration:audit": "node src/database/migrate.js --audit-only",
     "migration:rbac": "node src/database/migrate.js --rbac-only",
+    "migration:field-tracking": "node src/database/migrate.js --field-tracking-only",
     "seed:super-admin-dashboard": "node scripts/assign-tech-super-admin.js",
     "test": "node --test"
   },

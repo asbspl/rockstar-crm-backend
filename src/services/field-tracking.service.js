@@ -1,0 +1,953 @@
+const pool = require("../config/db");
+const ApiError = require("../utils/ApiError");
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+const PRIVATE_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-tracking-private");
+const LEGACY_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-tracking");
+
+const SESSION_LIMIT_MS = 10 * 60 * 60 * 1000;
+const STOP_RADIUS_METERS = 75;
+const configuredStopMinutes = Number(process.env.FIELD_TRACKING_STOP_MINUTES || 10);
+const STOP_MINIMUM_SECONDS = (Number.isFinite(configuredStopMinutes)
+  ? Math.min(15, Math.max(10, configuredStopMinutes))
+  : 10) * 60;
+
+function isAdminView(req) {
+  const permissions = req.auth?.permissions || [];
+  return permissions.includes("live_tracking.view_all");
+}
+
+async function resolveEmployeeForUser(req) {
+  const result = await pool.query(
+    `SELECT e.*
+     FROM public.users u
+     LEFT JOIN public.employees e
+       ON e.id = u.employee_id
+       OR (u.employee_id IS NULL AND LOWER(e.email) = LOWER(u.email))
+     WHERE u.id = $1
+     ORDER BY (e.id IS NOT NULL) DESC
+     LIMIT 1`,
+    [Number(req.auth.userId)]
+  );
+
+  if (!result.rows[0]?.id) {
+    throw new ApiError(403, "No employee record is linked to this account.");
+  }
+  return result.rows[0];
+}
+
+async function expireSessions() {
+  await pool.query(
+    `UPDATE public.field_tracking_sessions
+     SET status = 'expired',
+         stop_reason = 'expired',
+         ended_at = NOW(),
+         updated_at = NOW()
+     WHERE status = 'active'
+       AND expires_at <= NOW()
+     RETURNING id`
+  );
+
+  await pool.query(
+    `UPDATE public.field_tracking_stops s
+     SET ended_at = COALESCE(s.ended_at, NOW()),
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - s.started_at))::int),
+         updated_at = NOW()
+     FROM public.field_tracking_sessions t
+     WHERE s.session_id = t.id
+       AND t.status = 'expired'
+       AND s.ended_at IS NULL`
+  );
+  await pool.query(
+    `DELETE FROM public.field_tracking_stops
+     WHERE duration_seconds < $1
+       AND session_id IN (
+         SELECT id FROM public.field_tracking_sessions
+         WHERE status IN ('stopped', 'expired')
+       )`,
+    [STOP_MINIMUM_SECONDS]
+  );
+}
+
+function validateCoordinates(latitude, longitude) {
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+      lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    throw new ApiError(400, "A valid latitude and longitude are required.");
+  }
+  return { latitude: lat, longitude: lng };
+}
+
+function haversineMeters(aLat, aLng, bLat, bLng) {
+  const earthRadius = 6371000;
+  const toRadians = (value) => value * Math.PI / 180;
+  const dLat = toRadians(bLat - aLat);
+  const dLng = toRadians(bLng - aLng);
+  const lat1 = toRadians(aLat);
+  const lat2 = toRadians(bLat);
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 2 * earthRadius * Math.asin(Math.sqrt(h));
+}
+
+async function hydrateDailyStatistics(rows) {
+  if (!rows.length) return rows;
+  const sessionIds = rows.map((row) => row.id);
+  const [pointsResult, stopsResult] = await Promise.all([
+    pool.query(
+      `SELECT session_id, latitude, longitude, accuracy_meters, captured_at
+       FROM public.field_tracking_points
+       WHERE session_id = ANY($1::bigint[])
+       ORDER BY session_id, captured_at`,
+      [sessionIds]
+    ),
+    pool.query(
+      `SELECT session_id, COALESCE(SUM(duration_seconds), 0)::int AS stop_duration_seconds,
+              COUNT(*)::int AS stop_count
+       FROM public.field_tracking_stops
+       WHERE session_id = ANY($1::bigint[])
+         AND duration_seconds >= $2
+       GROUP BY session_id`,
+      [sessionIds, STOP_MINIMUM_SECONDS]
+    ),
+  ]);
+
+  const pointsBySession = new Map();
+  for (const point of pointsResult.rows) {
+    if (!pointsBySession.has(point.session_id)) pointsBySession.set(point.session_id, []);
+    pointsBySession.get(point.session_id).push(point);
+  }
+  const stopStats = new Map(stopsResult.rows.map((row) => [row.session_id, row]));
+
+  return rows.map((row) => {
+    const points = pointsBySession.get(row.id) || [];
+    let distanceMeters = 0;
+    let travelSeconds = 0;
+    let previous = null;
+    for (const point of points) {
+      const accuracy = point.accuracy_meters == null ? 100 : Number(point.accuracy_meters);
+      if (accuracy > 100) continue;
+      if (previous) {
+        const segment = haversineMeters(
+          Number(previous.latitude), Number(previous.longitude),
+          Number(point.latitude), Number(point.longitude)
+        );
+        const elapsed = (new Date(point.captured_at).getTime() - new Date(previous.captured_at).getTime()) / 1000;
+        if (segment >= 5 && segment <= 250 && elapsed > 0 && elapsed <= 15 * 60) {
+          distanceMeters += segment;
+          travelSeconds += elapsed;
+        }
+      }
+      previous = point;
+    }
+    const stop = stopStats.get(row.id);
+    const started = new Date(row.started_at).getTime();
+    const ended = new Date(row.ended_at || row.expires_at).getTime();
+    const trackingSeconds = Number.isFinite(started) && Number.isFinite(ended)
+      ? Math.max(0, Math.floor((ended - started) / 1000))
+      : 0;
+    return {
+      ...row,
+      distance_km: Number((distanceMeters / 1000).toFixed(2)),
+      tracking_duration_seconds: trackingSeconds,
+      stop_duration_seconds: stop ? Number(stop.stop_duration_seconds) : 0,
+      stop_count: stop ? Number(stop.stop_count) : 0,
+      travel_seconds: Math.floor(travelSeconds),
+    };
+  });
+}
+
+async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, capturedAt, accuracy) {
+  if (accuracy !== null && accuracy > 100) return;
+  const open = await pool.query(
+    `SELECT * FROM public.field_tracking_stops
+     WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL
+     ORDER BY started_at DESC LIMIT 1`,
+    [sessionId, employeeId]
+  );
+
+  if (!open.rows[0]) {
+    // A point starts a stop candidate, but it becomes a real stop only after
+    // the configured dwell duration is reached.
+    await pool.query(
+      `INSERT INTO public.field_tracking_stops
+       (employee_id, session_id, latitude, longitude, accuracy_meters, started_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [employeeId, sessionId, latitude, longitude, null, capturedAt]
+    );
+    return;
+  }
+
+  const stop = open.rows[0];
+  const distance = haversineMeters(
+    Number(stop.latitude), Number(stop.longitude), latitude, longitude
+  );
+  if (distance <= STOP_RADIUS_METERS) {
+    const elapsedSeconds = Math.max(
+      0,
+      Math.floor((new Date(capturedAt).getTime() - new Date(stop.started_at).getTime()) / 1000)
+    );
+    if (elapsedSeconds >= STOP_MINIMUM_SECONDS) {
+      await pool.query(
+        `UPDATE public.field_tracking_stops
+         SET duration_seconds = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [stop.id, elapsedSeconds]
+      );
+    }
+    await pool.query(
+      `UPDATE public.field_tracking_stops
+       SET ended_at = NULL,
+           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [stop.id, capturedAt]
+    );
+  } else {
+    await pool.query(
+      `UPDATE public.field_tracking_stops
+       SET ended_at = $2,
+           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [stop.id, capturedAt]
+    );
+    await pool.query(
+      `INSERT INTO public.field_tracking_stops
+       (employee_id, session_id, latitude, longitude, started_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [employeeId, sessionId, latitude, longitude, capturedAt]
+    );
+  }
+}
+
+async function getStatus(req) {
+  await expireSessions();
+  const employee = await resolveEmployeeForUser(req);
+  const result = await pool.query(
+    `SELECT s.*
+     FROM public.field_tracking_sessions s
+     WHERE s.employee_id = $1
+     ORDER BY s.started_at DESC
+     LIMIT 1`,
+    [employee.id]
+  );
+  return { employee, session: result.rows[0] || null };
+}
+
+async function startSession(req) {
+  console.log("[FT START] Resolving employee");
+
+  const employee = await resolveEmployeeForUser(req);
+
+  console.log("[FT START] Employee resolved:", employee.id);
+  console.log("[FT START] Expiring old sessions");
+
+  await expireSessions();
+
+  console.log("[FT START] Expiry cleanup completed");
+
+  // Existing remaining code as it is
+
+  const active = await pool.query(
+    `SELECT id, started_at, expires_at
+     FROM public.field_tracking_sessions
+     WHERE employee_id = $1 AND status = 'active'
+     LIMIT 1`,
+    [employee.id]
+  );
+  if (active.rows[0]) {
+    throw new ApiError(409, "An active tracking session already exists.");
+  }
+
+  const startedAt = new Date();
+  const expiresAt = new Date(startedAt.getTime() + SESSION_LIMIT_MS);
+  const result = await pool.query(
+    `INSERT INTO public.field_tracking_sessions
+     (employee_id, started_by_user_id, started_at, expires_at, status)
+     VALUES ($1, $2, $3, $4, 'active')
+     RETURNING *`,
+    [employee.id, Number(req.auth.userId), startedAt.toISOString(), expiresAt.toISOString()]
+  );
+  return { employee, session: result.rows[0] };
+}
+
+async function stopSession(req, sessionId) {
+  const employee = await resolveEmployeeForUser(req);
+  await expireSessions();
+  const result = await pool.query(
+    `UPDATE public.field_tracking_sessions
+     SET status = CASE WHEN status = 'expired' THEN 'expired' ELSE 'stopped' END,
+         stop_reason = CASE WHEN status = 'expired' THEN stop_reason ELSE 'manual' END,
+         ended_at = CASE WHEN status = 'expired' THEN ended_at ELSE NOW() END,
+         updated_at = NOW()
+     WHERE id = $1 AND employee_id = $2
+     RETURNING *`,
+    [sessionId, employee.id]
+  );
+  await pool.query(
+    `DELETE FROM public.field_tracking_stops
+     WHERE session_id=$1 AND employee_id=$2 AND duration_seconds < $3`,
+    [sessionId, employee.id, STOP_MINIMUM_SECONDS]
+  );
+  if (!result.rows[0]) throw new ApiError(403, "Tracking session not found.");
+
+  await pool.query(
+    `UPDATE public.field_tracking_stops
+     SET ended_at = COALESCE(ended_at, NOW()),
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at))::int),
+         updated_at = NOW()
+     WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL`,
+    [sessionId, employee.id]
+  );
+  return result.rows[0];
+}
+
+async function uploadPoints(req) {
+  const employee = await resolveEmployeeForUser(req);
+  await expireSessions();
+  const body = req.body;
+  const points = Array.isArray(body.points) ? body.points : [body];
+  if (!points.length) throw new ApiError(400, "At least one GPS point is required.");
+
+  const inserted = [];
+  for (const raw of points) {
+    const sessionId = Number(raw.session_id);
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+      throw new ApiError(400, "A valid tracking session ID is required.");
+    }
+    const session = await pool.query(
+      `SELECT * FROM public.field_tracking_sessions
+       WHERE id = $1 AND employee_id = $2`,
+      [sessionId, employee.id]
+    );
+    if (!session.rows[0]) throw new ApiError(403, "Tracking session not found.");
+    if (session.rows[0].status !== "active") {
+      throw new ApiError(409, "This tracking session is stopped or expired.");
+    }
+
+    const coords = validateCoordinates(raw.latitude, raw.longitude);
+    const accuracy = raw.accuracy_meters === undefined ? null : Number(raw.accuracy_meters);
+    if (accuracy !== null && (!Number.isFinite(accuracy) || accuracy < 0)) {
+      throw new ApiError(400, "GPS accuracy is invalid.");
+    }
+    if (accuracy !== null && accuracy > 100) continue;
+
+    const capturedAt = raw.captured_at ? new Date(raw.captured_at) : new Date();
+    if (Number.isNaN(capturedAt.getTime())) throw new ApiError(400, "GPS timestamp is invalid.");
+    if (capturedAt.getTime() > new Date(session.rows[0].expires_at).getTime() ||
+        capturedAt.getTime() < new Date(session.rows[0].started_at).getTime()) {
+      throw new ApiError(409, "GPS point is outside the tracking session.");
+    }
+
+    const result = await pool.query(
+      `INSERT INTO public.field_tracking_points
+       (employee_id, session_id, device_point_id, latitude, longitude,
+        accuracy_meters, speed_mps, heading_degrees, captured_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [
+        employee.id, sessionId, raw.device_point_id || null,
+        coords.latitude, coords.longitude, accuracy,
+        raw.speed_mps ?? null, raw.heading_degrees ?? null, capturedAt.toISOString(),
+      ]
+    );
+    if (result.rows[0]) {
+      inserted.push(result.rows[0]);
+      await closeOrUpdateStop(
+        sessionId, employee.id, coords.latitude, coords.longitude, capturedAt.toISOString(), accuracy
+      );
+    }
+  }
+  return inserted;
+}
+
+async function getHistory(req) {
+  await expireSessions();
+  const employee = await resolveEmployeeForUser(req);
+  const conditions = ["s.employee_id = $1"];
+  const values = [employee.id];
+  if (req.query.start_date) {
+    values.push(req.query.start_date);
+    conditions.push(`s.started_at >= $${values.length}::date`);
+  }
+  if (req.query.end_date) {
+    values.push(req.query.end_date);
+    conditions.push(`s.started_at < ($${values.length}::date + 1)`);
+  }
+  const result = await pool.query(
+    `SELECT s.*,
+      (SELECT COUNT(*)::int FROM public.field_tracking_points p WHERE p.session_id = s.id) AS point_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id = s.id) AS stop_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id = s.id) AS lead_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id = s.id AND l.status = 'converted') AS converted_lead_count
+     FROM public.field_tracking_sessions s
+     WHERE ${conditions.join(" AND")}
+     ORDER BY s.started_at DESC`,
+    values
+  );
+  return { employee, sessions: await hydrateDailyStatistics(result.rows) };
+}
+
+async function getRoute(req, sessionId) {
+  await expireSessions();
+  if (isAdminView(req)) {
+    const result = await pool.query(
+      `SELECT p.* FROM public.field_tracking_points p
+       WHERE p.session_id = $1
+       ORDER BY p.captured_at`,
+      [sessionId]
+    );
+    if (!result.rows.length) {
+      const owner = await pool.query(
+        "SELECT employee_id FROM public.field_tracking_sessions WHERE id = $1",
+        [sessionId]
+      );
+      if (!owner.rows[0]) throw new ApiError(404, "Tracking session not found.");
+    }
+    return result.rows;
+  }
+  const employee = await resolveEmployeeForUser(req);
+  const result = await pool.query(
+    `SELECT p.* FROM public.field_tracking_points p
+     JOIN public.field_tracking_sessions s ON s.id = p.session_id
+     WHERE p.session_id = $1 AND s.employee_id = $2
+     ORDER BY p.captured_at`,
+    [sessionId, employee.id]
+  );
+  if (!result.rows.length) {
+    const owner = await pool.query(
+      "SELECT employee_id FROM public.field_tracking_sessions WHERE id = $1",
+      [sessionId]
+    );
+    if (!owner.rows[0] || Number(owner.rows[0].employee_id) !== Number(employee.id)) {
+      throw new ApiError(403, "Tracking session not found.");
+    }
+  }
+  return result.rows;
+}
+
+async function getStops(req, sessionId) {
+  await expireSessions();
+  if (!sessionId) throw new ApiError(400, "Tracking session ID is required.");
+  if (isAdminView(req)) {
+    const result = await pool.query(
+      `SELECT s.*, e.employee_name
+       FROM public.field_tracking_stops s
+       JOIN public.employees e ON e.id = s.employee_id
+       WHERE s.session_id = $1 AND s.duration_seconds >= $2
+       ORDER BY s.started_at`,
+      [sessionId, STOP_MINIMUM_SECONDS]
+    );
+    if (!result.rows.length) {
+      const exists = await pool.query(
+        "SELECT id FROM public.field_tracking_sessions WHERE id = $1",
+        [sessionId]
+      );
+      if (!exists.rows[0]) throw new ApiError(404, "Tracking session not found.");
+    }
+    return result.rows;
+  }
+  const employee = await resolveEmployeeForUser(req);
+  const result = await pool.query(
+    `SELECT s.*, e.employee_name
+     FROM public.field_tracking_stops s
+     JOIN public.employees e ON e.id = s.employee_id
+     WHERE s.session_id = $1 AND s.employee_id = $2 AND s.duration_seconds >= $3
+     ORDER BY s.started_at`,
+    [sessionId, employee.id, STOP_MINIMUM_SECONDS]
+  );
+  if (!result.rows.length) {
+    const owner = await pool.query(
+      "SELECT employee_id FROM public.field_tracking_sessions WHERE id = $1",
+      [sessionId]
+    );
+    if (!owner.rows[0] || Number(owner.rows[0].employee_id) !== Number(employee.id)) {
+      throw new ApiError(403, "Tracking session not found.");
+    }
+  }
+  return result.rows;
+}
+
+async function getAdminActiveStatus() {
+  const result = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM public.field_tracking_sessions
+       WHERE status = 'active'
+         AND expires_at > NOW()
+     ) AS has_active_tracking`
+  );
+
+  return {
+    has_active_tracking: result.rows[0].has_active_tracking,
+  };
+}
+
+async function getAdminEmployees() {
+  const result = await pool.query(
+    `SELECT DISTINCT e.id AS employee_id, e.employee_name, e.employee_code
+     FROM public.employees e
+     JOIN public.users u
+       ON u.employee_id = e.id
+       OR (u.employee_id IS NULL AND LOWER(e.email) = LOWER(u.email))
+     JOIN public.permissions p
+       ON p.key IN ('live_tracking.view', 'live_tracking.view_all')
+      AND p.is_active = TRUE
+     JOIN public.permission_modules m
+       ON m.id = p.module_id
+      AND m.is_active = TRUE
+     WHERE e.status = 'active'
+       AND u.status = 'active'
+       AND u.account_status = 'approved'
+       AND u.is_deleted = FALSE
+       AND NOT EXISTS (
+         SELECT 1
+         FROM public.user_permissions denied
+         WHERE denied.user_id = u.id
+           AND denied.permission_id = p.id
+           AND denied.effect = 'deny'
+       )
+       AND (
+         EXISTS (
+           SELECT 1
+           FROM public.user_roles ur
+           JOIN public.roles r
+             ON r.id = ur.role_id
+            AND r.is_active = TRUE
+           JOIN public.role_permissions rp
+             ON rp.role_id = ur.role_id
+           WHERE ur.user_id = u.id
+             AND rp.permission_id = p.id
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM public.user_permissions granted
+           WHERE granted.user_id = u.id
+             AND granted.permission_id = p.id
+             AND granted.effect = 'grant'
+         )
+       )
+     ORDER BY e.employee_name`,
+  );
+  return result.rows;
+}
+
+async function getAdminLive(req) {
+  await expireSessions();
+  const employeeIds = req.query.employee_ids
+    ? String(req.query.employee_ids).split(",").map(Number).filter(Number.isSafeInteger)
+    : null;
+  const values = [];
+  let filter = "";
+  if (employeeIds?.length) {
+    values.push(employeeIds);
+    filter = `AND s.employee_id = ANY($1::bigint[])`;
+  }
+  const result = await pool.query(
+    `SELECT s.id AS session_id, s.started_at, s.expires_at, s.status,
+            e.id AS employee_id, e.employee_name, e.employee_code,
+            p.latitude, p.longitude, p.accuracy_meters, p.captured_at,
+            (
+              SELECT COALESCE(
+                json_agg(json_build_object(
+                  'latitude', sp.latitude,
+                  'longitude', sp.longitude,
+                  'started_at', sp.started_at,
+                  'ended_at', sp.ended_at,
+                  'duration_seconds', sp.duration_seconds
+                ) ORDER BY sp.started_at),
+                '[]'::json
+              )
+              FROM public.field_tracking_stops sp
+              WHERE sp.session_id = s.id
+                AND sp.duration_seconds >= ${STOP_MINIMUM_SECONDS}
+            ) AS stops
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id = s.employee_id
+     LEFT JOIN LATERAL (
+       SELECT * FROM public.field_tracking_points
+       WHERE session_id = s.id
+       ORDER BY captured_at DESC LIMIT 1
+     ) p ON TRUE
+     WHERE s.status = 'active' ${filter}
+     ORDER BY e.employee_name`,
+    values
+  );
+  return hydrateDailyStatistics(result.rows);
+}
+
+
+async function getAdminHistory(req) {
+  await expireSessions();
+  const conditions = [];
+  const values = [];
+  if (req.query.employee_id) {
+    values.push(Number(req.query.employee_id));
+    conditions.push(`s.employee_id = $${values.length}`);
+  }
+  if (req.query.start_date) {
+    values.push(req.query.start_date);
+    conditions.push(`s.started_at >= $${values.length}::date`);
+  }
+  if (req.query.end_date) {
+    values.push(req.query.end_date);
+    conditions.push(`s.started_at < ($${values.length}::date + 1)`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const result = await pool.query(
+    `SELECT s.*, e.employee_name, e.employee_code,
+      (SELECT COUNT(*)::int FROM public.field_tracking_points p WHERE p.session_id=s.id) AS point_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_stops t WHERE t.session_id=s.id) AS stop_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id=s.id) AS lead_count,
+      (SELECT COUNT(*)::int FROM public.field_tracking_leads l WHERE l.tracking_session_id=s.id AND l.status='converted') AS converted_lead_count
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id=s.employee_id
+     ${where}
+     ORDER BY s.started_at DESC`,
+    values
+  );
+  return result.rows;
+}
+
+async function validateLeadPhoto(file) {
+  const handle = await fs.promises.open(file.path, "r");
+  let header;
+  try {
+    header = Buffer.alloc(12);
+    await handle.read(header, 0, header.length, 0);
+  } finally {
+    await handle.close();
+  }
+  const isJpeg = file.mimetype === "image/jpeg" &&
+    header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+  const isPng = file.mimetype === "image/png" &&
+    header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  const isWebp = file.mimetype === "image/webp" &&
+    header.toString("ascii", 0, 4) === "RIFF" &&
+    header.toString("ascii", 8, 12) === "WEBP";
+  if (!isJpeg && !isPng && !isWebp) {
+    throw new ApiError(400, "The uploaded file is not a valid JPG, PNG, or WEBP photo.");
+  }
+}
+
+async function uploadLeadPhoto(req, file) {
+  if (!file) throw new ApiError(400, "A camera-captured shop/site photo is required.");
+  try {
+    await validateLeadPhoto(file);
+    const employee = await resolveEmployeeForUser(req);
+    const expiredUploads = await pool.query(
+      `DELETE FROM public.field_tracking_photo_uploads
+       WHERE expires_at <= NOW() AND consumed_at IS NULL
+       RETURNING file_name`
+    );
+    await Promise.all(expiredUploads.rows.map(async (row) => {
+      const expiredPath = path.join(PRIVATE_PHOTO_DIRECTORY, path.basename(row.file_name));
+      await fs.promises.unlink(expiredPath).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    }));
+    const uploadId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO public.field_tracking_photo_uploads
+       (upload_id, uploaded_by_user_id, employee_id, file_name, mime_type)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [uploadId, Number(req.auth.userId), employee.id, file.filename, file.mimetype]
+    );
+    return { upload_id: uploadId };
+  } catch (error) {
+    await fs.promises.unlink(file.path).catch((cleanupError) => {
+      if (cleanupError.code !== "ENOENT") console.error("Unable to remove rejected field photo:", cleanupError);
+    });
+    throw error;
+  }
+}
+
+async function discardLeadPhoto(req, uploadId) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId)) {
+    throw new ApiError(400, "A valid photo upload ID is required.");
+  }
+  const employee = await resolveEmployeeForUser(req);
+  const result = await pool.query(
+    `DELETE FROM public.field_tracking_photo_uploads
+     WHERE upload_id = $1 AND uploaded_by_user_id = $2 AND employee_id = $3
+       AND consumed_at IS NULL
+     RETURNING file_name`,
+    [uploadId, Number(req.auth.userId), employee.id]
+  );
+  if (result.rows[0]) {
+    const filePath = path.join(PRIVATE_PHOTO_DIRECTORY, path.basename(result.rows[0].file_name));
+    await fs.promises.unlink(filePath).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+  return { discarded: Boolean(result.rows[0]) };
+}
+
+async function createLead(req) {
+  const employee = await resolveEmployeeForUser(req);
+  const coords = validateCoordinates(req.body.latitude, req.body.longitude);
+  if (!String(req.body.lead_name || "").trim()) {
+    throw new ApiError(400, "Lead name is required.");
+  }
+  const uploadId = String(req.body.shop_photo_upload_id || "");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId)) {
+    throw new ApiError(400, "Capture and upload a new shop/site photo before submitting the lead.");
+  }
+  const accuracy = Number(req.body.gps_accuracy_meters);
+  if (!Number.isFinite(accuracy) || accuracy < 0) {
+    throw new ApiError(400, "A valid GPS accuracy is required.");
+  }
+
+  const client = await pool.connect();
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const photoResult = await client.query(
+      `SELECT upload_id, file_name
+       FROM public.field_tracking_photo_uploads
+       WHERE upload_id = $1
+         AND uploaded_by_user_id = $2
+         AND employee_id = $3
+         AND consumed_at IS NULL
+         AND expires_at > NOW()
+       FOR UPDATE`,
+      [uploadId, Number(req.auth.userId), employee.id]
+    );
+    if (!photoResult.rows[0]) {
+      throw new ApiError(400, "The captured photo is missing, expired, or already used. Capture and upload it again.");
+    }
+
+  let sessionId = null;
+  if (req.body.tracking_session_id) {
+    sessionId = Number(req.body.tracking_session_id);
+    const session = await client.query(
+      `SELECT id FROM public.field_tracking_sessions
+       WHERE id=$1 AND employee_id=$2 AND status='active'
+       AND expires_at > NOW()`,
+      [sessionId, employee.id]
+    );
+    if (!session.rows[0]) throw new ApiError(403, "Tracking session is invalid.");
+  }
+
+  const shortName = String(req.body.short_name || "").trim() ||
+    String(req.body.lead_name).trim().split(/\s+/).slice(0, 3).map(word => word[0]).join("").toUpperCase();
+  const photoPath = `/uploads/field-tracking-private/${path.basename(photoResult.rows[0].file_name)}`;
+  const result = await client.query(
+    `INSERT INTO public.field_tracking_leads
+     (employee_id, submitted_by_user_id, tracking_session_id, lead_name, short_name,
+      contact_person, phone, email, address, latitude, longitude,
+      gps_accuracy_meters, submitted_at, shop_photo_path)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),$13)
+     RETURNING *`,
+    [
+      employee.id, Number(req.auth.userId), sessionId,
+      String(req.body.lead_name).trim(), shortName,
+      req.body.contact_person || null, req.body.phone || null,
+      req.body.email || null, req.body.address || null,
+      coords.latitude, coords.longitude, accuracy,
+      photoPath,
+    ]
+  );
+  await client.query(
+    `UPDATE public.field_tracking_photo_uploads
+     SET consumed_at = NOW(), lead_id = $2
+     WHERE upload_id = $1`,
+    [uploadId, result.rows[0].id]
+  );
+  await client.query("COMMIT");
+  transactionOpen = false;
+  return result.rows[0];
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function getLeadPhoto(req, leadId) {
+  const lead = await getLead(req, leadId);
+  const fileName = path.basename(lead.shop_photo_path || "");
+  if (!fileName) throw new ApiError(404, "Lead photo not found.");
+  const filePath = lead.shop_photo_path.startsWith("/uploads/field-tracking-private/")
+    ? path.join(PRIVATE_PHOTO_DIRECTORY, fileName)
+    : lead.shop_photo_path.startsWith("/uploads/field-tracking/")
+      ? path.join(LEGACY_PHOTO_DIRECTORY, fileName)
+      : null;
+  if (!filePath) throw new ApiError(404, "Lead photo not found.");
+  return {
+    filePath,
+    contentType: path.extname(fileName).toLowerCase() === ".png"
+      ? "image/png"
+      : path.extname(fileName).toLowerCase() === ".webp"
+        ? "image/webp"
+        : "image/jpeg",
+  };
+}
+
+async function getLeads(req) {
+  if (isAdminView(req)) {
+    const conditions = [];
+    const values = [];
+    if (req.query.employee_id) {
+      values.push(Number(req.query.employee_id));
+      conditions.push(`l.employee_id = $${values.length}`);
+    }
+    if (req.query.start_date) {
+      values.push(req.query.start_date);
+      conditions.push(`l.submitted_at >= $${values.length}::date`);
+    }
+    if (req.query.end_date) {
+      values.push(req.query.end_date);
+      conditions.push(`l.submitted_at < ($${values.length}::date + 1)`);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const result = await pool.query(
+      `SELECT l.*, e.employee_name, e.employee_code
+       FROM public.field_tracking_leads l
+       JOIN public.employees e ON e.id=l.employee_id
+       ${where}
+       ORDER BY l.submitted_at DESC`,
+      values
+    );
+    return result.rows;
+  }
+  const employee = await resolveEmployeeForUser(req);
+  const conditions = ["l.employee_id=$1"];
+  const values = [employee.id];
+  if (req.query.start_date) {
+    values.push(req.query.start_date);
+    conditions.push(`l.submitted_at >= $${values.length}::date`);
+  }
+  if (req.query.end_date) {
+    values.push(req.query.end_date);
+    conditions.push(`l.submitted_at < ($${values.length}::date + 1)`);
+  }
+  const result = await pool.query(
+    `SELECT l.*, e.employee_name, e.employee_code
+     FROM public.field_tracking_leads l
+     JOIN public.employees e ON e.id=l.employee_id
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY l.submitted_at DESC`,
+    values
+  );
+  return result.rows;
+}
+
+async function getLead(req, leadId) {
+  if (isAdminView(req)) {
+    const result = await pool.query(
+      `SELECT l.*, e.employee_name, e.employee_code
+       FROM public.field_tracking_leads l
+       JOIN public.employees e ON e.id=l.employee_id
+       WHERE l.id=$1`,
+      [leadId]
+    );
+    if (!result.rows[0]) throw new ApiError(403, "Lead not found.");
+    return result.rows[0];
+  }
+  const employee = await resolveEmployeeForUser(req);
+  const result = await pool.query(
+    `SELECT l.*, e.employee_name, e.employee_code
+     FROM public.field_tracking_leads l
+     JOIN public.employees e ON e.id=l.employee_id
+     WHERE l.id=$1 AND l.employee_id=$2`,
+    [leadId, employee.id]
+  );
+  if (!result.rows[0]) throw new ApiError(403, "Lead not found.");
+  return result.rows[0];
+}
+
+async function updateLeadStatus(req, leadId) {
+  const status = String(req.body.status || "").trim();
+  if (!["follow_up", "converted", "not_converted", "lost"].includes(status)) {
+    throw new ApiError(400, "Invalid lead status.");
+  }
+
+  if (!isAdminView(req)) {
+    const lead = await getLead(req, leadId);
+    if (lead.status !== status && status === "converted") {
+      throw new ApiError(403, "Only authorized CRM users can mark a lead converted.");
+    }
+  }
+
+  const lead = await getLead(req, leadId);
+  let clientId = lead.converted_client_id;
+  if (status === "converted") {
+    if (!clientId) {
+      const clientCode = `FT-${Date.now()}`;
+      const client = await pool.query(
+        `INSERT INTO public.clients
+         (client_code, client_name, client_phone, client_email, address_line1,
+          under_employee_id, client_status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,'Active',NOW(),NOW())
+         RETURNING id`,
+        [
+          clientCode, lead.lead_name, lead.phone, lead.email,
+          lead.address, lead.employee_id,
+        ]
+      );
+      clientId = client.rows[0].id;
+    }
+  }
+  const result = await pool.query(
+    `UPDATE public.field_tracking_leads
+     SET status=$1,
+         converted_client_id=$2,
+         converted_at=CASE WHEN $1='converted' THEN COALESCE(converted_at,NOW()) ELSE converted_at END,
+         updated_at=NOW()
+     WHERE id=$3
+     RETURNING *`,
+    [status, clientId, leadId]
+  );
+  return result.rows[0];
+}
+
+async function exportReport(req) {
+  const result = isAdminView(req)
+    ? await getAdminHistory(req)
+    : (await getHistory(req)).sessions;
+
+  const escape = (value) => {
+    if (value === null || value === undefined) return "";
+    return `"${String(value).replace(/"/g, '""')}"`;
+  };
+  const headers = [
+    "employee_name", "session_id", "started_at", "ended_at", "status",
+    "expires_at", "point_count", "stop_count", "lead_count", "converted_lead_count",
+  ];
+  const lines = [headers.join(",")];
+  for (const row of result) {
+    lines.push(headers.map((header) => escape(row[header])).join(","));
+  }
+  return lines.join("\n");
+}
+
+module.exports = {
+  getStatus,
+  startSession,
+  stopSession,
+  uploadPoints,
+  getHistory,
+  getRoute,
+  getStops,
+  getAdminLive,
+    getAdminActiveStatus,
+  getAdminEmployees,
+  getAdminHistory,
+  uploadLeadPhoto,
+  discardLeadPhoto,
+  createLead,
+  getLeadPhoto,
+  getLeads,
+  getLead,
+  updateLeadStatus,
+  exportReport,
+};

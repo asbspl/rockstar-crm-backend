@@ -82,6 +82,11 @@ app.use("/api", auditContextMiddleware, (req, res, next) => {
 });
 
 app.use(
+  "/uploads/field-tracking",
+  (_req, res) => res.sendStatus(404)
+);
+
+app.use(
   "/uploads",
   express.static(path.join(__dirname, "../uploads"))
 );

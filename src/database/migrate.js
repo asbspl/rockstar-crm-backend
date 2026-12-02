@@ -47,6 +47,24 @@ const dynamicRbacMigrationPath = path.join(
   "0019_dynamic_rbac.sql"
 );
 
+const fieldTrackingMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0020_field_tracking.sql"
+);
+
+const fieldTrackingPhotoMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0021_field_tracking_photo_uploads.sql"
+);
+
+const fieldTrackingExpiryMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0022_field_tracking_session_expiry_10_hours.sql"
+);
+
 const expectedColumns = {
   id: {
     type: "bigint",
@@ -485,6 +503,11 @@ async function runMigration() {
       // Migration 0019 preserves current assignments while adding modules and overrides.
       await client.query(readMigration(dynamicRbacMigrationPath));
 
+      // Migration 0020 adds employee-wise field tracking and lead GPS records.
+      await client.query(readMigration(fieldTrackingMigrationPath));
+      await client.query(readMigration(fieldTrackingPhotoMigrationPath));
+      await client.query(readMigration(fieldTrackingExpiryMigrationPath));
+
       await client.query("COMMIT");
 
       console.log(
@@ -501,6 +524,7 @@ async function runMigration() {
           "password reset tokens ready",
           "audit logs ready",
           "dynamic RBAC ready",
+          "field tracking ready",
         ].join("; ") + "."
       );
 
@@ -595,12 +619,40 @@ async function runAuditLogsMigration() {
   }
 }
 
+async function runFieldTrackingMigration() {
+  let client;
+
+  try {
+    client = await databasePool.connect();
+    await client.query("BEGIN");
+    await client.query(readMigration(fieldTrackingMigrationPath));
+    await client.query(readMigration(fieldTrackingPhotoMigrationPath));
+    await client.query(readMigration(fieldTrackingExpiryMigrationPath));
+    await client.query("COMMIT");
+    console.log("Field tracking migration applied successfully.");
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Field tracking migration rollback failed:", rollbackError.message);
+      }
+    }
+    throw error;
+  } finally {
+    if (client) client.release();
+    await databasePool.end();
+  }
+}
+
 if (require.main === module) {
   const migration = process.argv.includes("--audit-only")
     ? runAuditLogsMigration
     : process.argv.includes("--rbac-only")
       ? runDynamicRbacMigration
-      : runMigration;
+      : process.argv.includes("--field-tracking-only")
+        ? runFieldTrackingMigration
+        : runMigration;
 
   migration().catch((error) => {
     console.error(
