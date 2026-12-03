@@ -116,6 +116,29 @@ function haversineMeters(aLat, aLng, bLat, bLng) {
   return 2 * earthRadius * Math.asin(Math.sqrt(h));
 }
 
+function calculateRouteStatistics(points) {
+  let distanceMeters = 0;
+  let travelSeconds = 0;
+  let previous = null;
+  for (const point of points) {
+    const accuracy = point.accuracy_meters == null ? 100 : Number(point.accuracy_meters);
+    if (accuracy > 100) continue;
+    if (previous) {
+      const segment = haversineMeters(
+        Number(previous.latitude), Number(previous.longitude),
+        Number(point.latitude), Number(point.longitude)
+      );
+      const elapsed = (new Date(point.captured_at).getTime() - new Date(previous.captured_at).getTime()) / 1000;
+      if (segment >= 5 && segment <= 250 && elapsed > 0 && elapsed <= 15 * 60) {
+        distanceMeters += segment;
+        travelSeconds += elapsed;
+      }
+    }
+    previous = point;
+  }
+  return { distanceMeters, travelSeconds };
+}
+
 async function hydrateDailyStatistics(rows) {
   if (!rows.length) return rows;
   const sessionIds = rows.map((row) => row.id);
@@ -147,25 +170,7 @@ async function hydrateDailyStatistics(rows) {
 
   return rows.map((row) => {
     const points = pointsBySession.get(row.id) || [];
-    let distanceMeters = 0;
-    let travelSeconds = 0;
-    let previous = null;
-    for (const point of points) {
-      const accuracy = point.accuracy_meters == null ? 100 : Number(point.accuracy_meters);
-      if (accuracy > 100) continue;
-      if (previous) {
-        const segment = haversineMeters(
-          Number(previous.latitude), Number(previous.longitude),
-          Number(point.latitude), Number(point.longitude)
-        );
-        const elapsed = (new Date(point.captured_at).getTime() - new Date(previous.captured_at).getTime()) / 1000;
-        if (segment >= 5 && segment <= 250 && elapsed > 0 && elapsed <= 15 * 60) {
-          distanceMeters += segment;
-          travelSeconds += elapsed;
-        }
-      }
-      previous = point;
-    }
+    const { distanceMeters, travelSeconds } = calculateRouteStatistics(points);
     const stop = stopStats.get(row.id);
     const started = new Date(row.started_at).getTime();
     const ended = new Date(row.ended_at || row.expires_at).getTime();
@@ -660,6 +665,218 @@ async function getAdminHistory(req) {
   return await hydrateDailyStatistics(result.rows);
 }
 
+function parseUtcDay(dateValue) {
+  const date = String(dateValue || "");
+  const start = new Date(`${date}T00:00:00.000Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      Number.isNaN(start.getTime()) ||
+      start.toISOString().slice(0, 10) !== date) {
+    throw new ApiError(400, "A valid tracking date is required.");
+  }
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { date, start: start.toISOString(), end: end.toISOString() };
+}
+
+async function getDailyMapData(req) {
+  const day = parseUtcDay(req.query.date);
+  await expireSessions();
+
+  const values = [day.start, day.end];
+  let employeeFilter = "";
+  if (isAdminView(req)) {
+    const rawEmployeeIds = req.query.employee_ids ?? req.query.employee_id;
+    if (rawEmployeeIds !== undefined && String(rawEmployeeIds).trim() !== "") {
+      const employeeIds = [...new Set(String(rawEmployeeIds).split(",").map((value) => {
+        const id = Number(value.trim());
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          throw new ApiError(400, "Employee filters must contain valid employee IDs.");
+        }
+        return id;
+      }))];
+      values.push(employeeIds);
+      employeeFilter = `AND s.employee_id = ANY($${values.length}::bigint[])`;
+    }
+  } else {
+    const employee = await resolveEmployeeForUser(req);
+    values.push(employee.id);
+    employeeFilter = `AND s.employee_id = $${values.length}`;
+  }
+
+  const sessionsResult = await pool.query(
+    `SELECT s.id, s.employee_id, s.started_at, s.ended_at, s.expires_at,
+            s.status, s.stop_reason,
+            e.employee_name, e.employee_code,
+            GREATEST(s.started_at, $1::timestamptz) AS day_started_at,
+            LEAST(COALESCE(s.ended_at, s.expires_at), $2::timestamptz) AS day_ended_at
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id = s.employee_id
+     WHERE s.started_at < $2::timestamptz
+       AND COALESCE(s.ended_at, s.expires_at) > $1::timestamptz
+       ${employeeFilter}
+     ORDER BY e.employee_name, s.started_at, s.id`,
+    values
+  );
+  if (!sessionsResult.rows.length) {
+    return { date: day.date, employees: [] };
+  }
+
+  const sessionIds = sessionsResult.rows.map((row) => row.id);
+  const [pointsResult, stopsResult, leadsResult] = await Promise.all([
+    pool.query(
+      `SELECT *
+       FROM public.field_tracking_points
+       WHERE session_id = ANY($1::bigint[])
+         AND captured_at >= $2::timestamptz
+         AND captured_at < $3::timestamptz
+       ORDER BY session_id, captured_at, id`,
+      [sessionIds, day.start, day.end]
+    ),
+    pool.query(
+      `SELECT s.*,
+              latest.last_point_at,
+              (s.started_at >= $2::timestamptz AND s.started_at < $3::timestamptz) AS started_on_date,
+              GREATEST(0, EXTRACT(EPOCH FROM (
+                LEAST(COALESCE(s.ended_at, latest.last_point_at, $3::timestamptz), $3::timestamptz)
+                - GREATEST(s.started_at, $2::timestamptz)
+              ))::int) AS day_duration_seconds
+       FROM public.field_tracking_stops s
+       LEFT JOIN LATERAL (
+         SELECT MAX(p.captured_at) AS last_point_at
+         FROM public.field_tracking_points p
+         WHERE p.session_id = s.session_id
+       ) latest ON TRUE
+       WHERE s.session_id = ANY($1::bigint[])
+         AND s.started_at < $3::timestamptz
+         AND COALESCE(s.ended_at, latest.last_point_at, s.started_at) > $2::timestamptz
+         AND s.duration_seconds >= $4
+       ORDER BY s.session_id, s.started_at, s.id`,
+      [sessionIds, day.start, day.end, STOP_MINIMUM_SECONDS]
+    ),
+    pool.query(
+      `SELECT l.*, e.employee_name, e.employee_code
+       FROM public.field_tracking_leads l
+       JOIN public.employees e ON e.id = l.employee_id
+       WHERE l.tracking_session_id = ANY($1::bigint[])
+         AND l.submitted_at >= $2::timestamptz
+         AND l.submitted_at < $3::timestamptz
+       ORDER BY l.submitted_at, l.id`,
+      [sessionIds, day.start, day.end]
+    ),
+  ]);
+
+  const pointsBySession = new Map();
+  for (const point of pointsResult.rows) {
+    const key = String(point.session_id);
+    if (!pointsBySession.has(key)) pointsBySession.set(key, []);
+    pointsBySession.get(key).push(point);
+  }
+  const stopsBySession = new Map();
+  for (const stop of stopsResult.rows) {
+    const key = String(stop.session_id);
+    if (!stopsBySession.has(key)) stopsBySession.set(key, []);
+    stopsBySession.get(key).push(stop);
+  }
+  const leadsBySession = new Map();
+  for (const lead of leadsResult.rows) {
+    const key = String(lead.tracking_session_id);
+    if (!leadsBySession.has(key)) leadsBySession.set(key, []);
+    leadsBySession.get(key).push(lead);
+  }
+
+  const employeesById = new Map();
+  const dayStartMs = new Date(day.start).getTime();
+  const dayEndMs = new Date(day.end).getTime();
+  const nowMs = Date.now();
+  for (const row of sessionsResult.rows) {
+    const employeeId = Number(row.employee_id);
+    const sessionId = Number(row.id);
+    const sessionKey = String(row.id);
+    const points = pointsBySession.get(sessionKey) || [];
+    const session = {
+      session_id: sessionId,
+      started_at: row.started_at,
+      ended_at: row.ended_at,
+      expires_at: row.expires_at,
+      status: row.status,
+      stop_reason: row.stop_reason,
+      day_started_at: row.day_started_at,
+      day_ended_at: row.day_ended_at,
+      points,
+      stops: stopsBySession.get(sessionKey) || [],
+      leads: leadsBySession.get(sessionKey) || [],
+    };
+    const employeeKey = String(employeeId);
+    if (!employeesById.has(employeeKey)) {
+      employeesById.set(employeeKey, {
+        employee_id: employeeId,
+        employee_name: row.employee_name,
+        employee_code: row.employee_code,
+        sessions: [],
+      });
+    }
+    employeesById.get(employeeKey).sessions.push(session);
+  }
+
+  const employees = [...employeesById.values()].map((employee) => {
+    let activeSessionCount = 0;
+    let trackingDurationSeconds = 0;
+    let distanceMeters = 0;
+    let travelSeconds = 0;
+    let firstStartedAt = null;
+    let lastEndedAt = null;
+    let stopCount = 0;
+    let stopDurationSeconds = 0;
+    let leadCount = 0;
+
+    for (const session of employee.sessions) {
+      const startMs = Math.max(new Date(session.started_at).getTime(), dayStartMs);
+      const sessionEndMs = new Date(session.ended_at || session.expires_at).getTime();
+      const endMs = Math.min(sessionEndMs, dayEndMs, nowMs);
+      const duration = Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? Math.max(0, Math.floor((endMs - startMs) / 1000))
+        : 0;
+      trackingDurationSeconds += duration;
+      if (firstStartedAt === null || startMs < firstStartedAt) firstStartedAt = startMs;
+      if (session.status === "active" && !session.ended_at) {
+        activeSessionCount += 1;
+      } else if (lastEndedAt === null || endMs > lastEndedAt) {
+        lastEndedAt = endMs;
+      }
+
+      const routeStats = calculateRouteStatistics(session.points);
+      distanceMeters += routeStats.distanceMeters;
+      travelSeconds += routeStats.travelSeconds;
+      stopCount += session.stops.length;
+      stopDurationSeconds += session.stops.reduce(
+        (total, stop) => total + Number(stop.day_duration_seconds || 0),
+        0
+      );
+      leadCount += session.leads.length;
+    }
+
+    employee.summary = {
+      employee_id: employee.employee_id,
+      employee_name: employee.employee_name,
+      employee_code: employee.employee_code,
+      tracking_date: day.date,
+      session_count: employee.sessions.length,
+      active_session_count: activeSessionCount,
+      status: activeSessionCount ? "active" : "stopped",
+      started_at: firstStartedAt === null ? null : new Date(firstStartedAt).toISOString(),
+      ended_at: activeSessionCount || lastEndedAt === null ? null : new Date(lastEndedAt).toISOString(),
+      tracking_duration_seconds: trackingDurationSeconds,
+      distance_km: Number((distanceMeters / 1000).toFixed(2)),
+      travel_seconds: Math.floor(travelSeconds),
+      stop_count: stopCount,
+      stop_duration_seconds: stopDurationSeconds,
+      lead_count: leadCount,
+    };
+    return employee;
+  });
+
+  return { date: day.date, employees };
+}
+
 async function validateLeadPhoto(file) {
   const handle = await fs.promises.open(file.path, "r");
   let header;
@@ -1112,6 +1329,7 @@ module.exports = {
     getAdminActiveStatus,
   getAdminEmployees,
   getAdminHistory,
+  getDailyMapData,
   uploadLeadPhoto,
   discardLeadPhoto,
   createLead,

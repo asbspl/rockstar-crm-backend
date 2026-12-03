@@ -101,6 +101,13 @@ router.get("/history",
     catch (error) { handleError(res, error); }
   });
 
+router.get("/daily-map",
+  authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
+  async (req, res) => {
+    try { send(res, await fieldTracking.getDailyMapData(req), "Daily tracking data fetched."); }
+    catch (error) { handleError(res, error); }
+  });
+
 router.get("/routes/:sessionId",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
   async (req, res) => {
