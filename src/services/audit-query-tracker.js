@@ -3,6 +3,8 @@ const { auditContext } = require("./audit-context");
 const clientStates = new WeakMap();
 const ignoredTables = new Set([
   "audit_logs",
+  "field_tracking_points",
+  "field_tracking_stops",
   "password_reset_tokens",
   "refresh_tokens",
 ]);

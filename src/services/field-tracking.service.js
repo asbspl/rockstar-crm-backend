@@ -9,10 +9,92 @@ const LEGACY_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-tracki
 
 const SESSION_LIMIT_MS = 10 * 60 * 60 * 1000;
 const STOP_RADIUS_METERS = 75;
+const GPS_POINT_WRITE_LOCK = 741923;
+const SESSION_CLEANUP_LOCK = 741924;
+const STOP_AREA_CACHE_MAX_SIZE = 2000;
+const STOP_AREA_CACHE_SUCCESS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const STOP_AREA_CACHE_FAILURE_TTL_MS = 5 * 60 * 1000;
 const configuredStopMinutes = Number(process.env.FIELD_TRACKING_STOP_MINUTES || 10);
 const STOP_MINIMUM_SECONDS = (Number.isFinite(configuredStopMinutes)
   ? Math.min(15, Math.max(10, configuredStopMinutes))
   : 10) * 60;
+const stopAreaCache = new Map();
+const stopAreaLookups = new Map();
+let nextStopAreaLookupAt = 0;
+
+function cacheStopArea(key, area) {
+  if (stopAreaCache.size >= STOP_AREA_CACHE_MAX_SIZE) {
+    stopAreaCache.delete(stopAreaCache.keys().next().value);
+  }
+  stopAreaCache.set(key, {
+    area,
+    expiresAt: Date.now() + (area ? STOP_AREA_CACHE_SUCCESS_TTL_MS : STOP_AREA_CACHE_FAILURE_TTL_MS),
+  });
+}
+
+async function reverseGeocodeStopArea(latitude, longitude) {
+  const waitMs = Math.max(0, nextStopAreaLookupAt - Date.now());
+  nextStopAreaLookupAt = Math.max(Date.now(), nextStopAreaLookupAt) + 1100;
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+  const url = new URL("https://nominatim.openstreetmap.org/reverse");
+  url.searchParams.set("format", "jsonv2");
+  url.searchParams.set("addressdetails", "1");
+  url.searchParams.set("lat", String(latitude));
+  url.searchParams.set("lon", String(longitude));
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "RockstarCRM Field Tracking/1.0",
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+
+    const result = await response.json();
+    const address = result.address || {};
+    const locality = address.suburb || address.neighbourhood || address.quarter ||
+      address.village || address.hamlet || address.city_district;
+    const city = address.city || address.town || address.municipality || address.county;
+    if (locality && city && locality.toLocaleLowerCase() !== city.toLocaleLowerCase()) {
+      return `${locality}, ${city}`;
+    }
+    return locality || city || address.state_district || address.state ||
+      address.country || result.display_name || null;
+  } catch (error) {
+    console.warn("Unable to reverse geocode a Field Tracking stop:", error.message);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getStopArea(latitude, longitude) {
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+    return Promise.resolve(null);
+  }
+
+  const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+  const cached = stopAreaCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.area);
+  if (cached) stopAreaCache.delete(key);
+  if (stopAreaLookups.has(key)) return stopAreaLookups.get(key);
+
+  const lookup = reverseGeocodeStopArea(lat, lng).then((area) => {
+    cacheStopArea(key, area);
+    return area;
+  }).finally(() => {
+    stopAreaLookups.delete(key);
+  });
+  stopAreaLookups.set(key, lookup);
+  return lookup;
+}
 
 function isAdminView(req) {
   const permissions = req.auth?.permissions || [];
@@ -53,47 +135,87 @@ async function resolveEmployeeForUser(req) {
 }
 
 async function expireSessions() {
-  await pool.query(
-    `UPDATE public.field_tracking_sessions
-     SET status = 'expired',
-         stop_reason = 'expired',
-         ended_at = NOW(),
-         updated_at = NOW()
-     WHERE status = 'active'
-       AND expires_at <= NOW()
-     RETURNING id`
-  );
+  const client = await pool.connect();
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const lock = await client.query(
+      "SELECT pg_try_advisory_xact_lock($1, $2) AS acquired",
+      [SESSION_CLEANUP_LOCK, 1]
+    );
+    if (!lock.rows[0]?.acquired) {
+      await client.query("COMMIT");
+      transactionOpen = false;
+      return false;
+    }
 
-  await pool.query(
-    `UPDATE public.field_tracking_stops s
-     SET ended_at = COALESCE(s.ended_at, p.captured_at),
-         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (p.captured_at - s.started_at))::int),
-         stop_status = CASE WHEN EXTRACT(EPOCH FROM (p.captured_at - s.started_at)) >= $1 THEN 'confirmed' ELSE 'candidate' END,
-         stop_date = COALESCE(s.stop_date, (s.started_at AT TIME ZONE 'UTC')::date),
-         updated_at = NOW()
-     FROM public.field_tracking_sessions t
-     LEFT JOIN LATERAL (
-       SELECT captured_at FROM public.field_tracking_points
-       WHERE session_id = t.id
-       ORDER BY captured_at DESC LIMIT 1
-     ) p ON TRUE
-     WHERE s.session_id = t.id
-       AND t.status = 'expired'
-       AND s.ended_at IS NULL
-       AND p.captured_at IS NOT NULL`,
-    [STOP_MINIMUM_SECONDS]
-  );
-  await pool.query(
-    `DELETE FROM public.field_tracking_stops
-     WHERE duration_seconds < $1
-       AND session_id IN (
-         SELECT id FROM public.field_tracking_sessions
-         WHERE status IN ('stopped', 'expired')
-       )`,
-    [STOP_MINIMUM_SECONDS]
-  );
+    await client.query(
+      `UPDATE public.field_tracking_sessions
+       SET status = 'expired',
+           stop_reason = 'expired',
+           ended_at = expires_at,
+           updated_at = NOW()
+       WHERE status = 'active'
+         AND expires_at <= NOW()`
+    );
+    await client.query(
+      `UPDATE public.field_tracking_stops s
+       SET ended_at = COALESCE(s.ended_at, p.captured_at),
+           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (p.captured_at - s.started_at))::int),
+           stop_status = CASE WHEN EXTRACT(EPOCH FROM (p.captured_at - s.started_at)) >= $1 THEN 'confirmed' ELSE 'candidate' END,
+           stop_date = COALESCE(s.stop_date, (s.started_at AT TIME ZONE 'UTC')::date),
+           updated_at = NOW()
+       FROM public.field_tracking_sessions t
+       LEFT JOIN LATERAL (
+         SELECT captured_at FROM public.field_tracking_points
+         WHERE session_id = t.id
+         ORDER BY captured_at DESC LIMIT 1
+       ) p ON TRUE
+       WHERE s.session_id = t.id
+         AND t.status = 'expired'
+         AND s.ended_at IS NULL
+         AND p.captured_at IS NOT NULL`,
+      [STOP_MINIMUM_SECONDS]
+    );
+    await client.query(
+      `DELETE FROM public.field_tracking_stops
+       WHERE duration_seconds < $1
+         AND session_id IN (
+           SELECT id FROM public.field_tracking_sessions
+           WHERE status IN ('stopped', 'expired')
+         )`,
+      [STOP_MINIMUM_SECONDS]
+    );
+    await client.query("COMMIT");
+    transactionOpen = false;
+    return true;
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
+async function startSessionExpiryJob() {
+  await expireSessions();
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await expireSessions();
+    } catch (error) {
+      console.error("Field Tracking expiry cleanup failed:", error.message);
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(run, 30000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
 function validateCoordinates(latitude, longitude) {
   const lat = Number(latitude);
   const lng = Number(longitude);
@@ -188,9 +310,9 @@ async function hydrateDailyStatistics(rows) {
   });
 }
 
-async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, capturedAt, accuracy) {
-  if (accuracy !== null && accuracy > 100) return;
-  const open = await pool.query(
+async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude, capturedAt, accuracy) {
+  if (accuracy !== null && accuracy > 200) return;
+  const open = await db.query(
     `SELECT * FROM public.field_tracking_stops
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL
      ORDER BY started_at DESC LIMIT 1`,
@@ -200,7 +322,7 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
   if (!open.rows[0]) {
     // A point starts a stop candidate, but it becomes a real stop only after
     // the configured dwell duration is reached.
-    await pool.query(
+    await db.query(
       `INSERT INTO public.field_tracking_stops
        (employee_id, session_id, latitude, longitude, accuracy_meters, started_at, stop_date, stop_status)
        VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'UTC')::date, 'candidate')`,
@@ -219,7 +341,7 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
       Math.floor((new Date(capturedAt).getTime() - new Date(stop.started_at).getTime()) / 1000)
     );
     if (elapsedSeconds >= STOP_MINIMUM_SECONDS) {
-      await pool.query(
+      await db.query(
         `UPDATE public.field_tracking_stops
          SET duration_seconds = $2,
              stop_status = 'confirmed',
@@ -229,7 +351,7 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
         [stop.id, elapsedSeconds]
       );
     }
-    await pool.query(
+    await db.query(
       `UPDATE public.field_tracking_stops
        SET ended_at = NULL,
            duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
@@ -238,7 +360,7 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
       [stop.id, capturedAt]
     );
   } else {
-    await pool.query(
+    await db.query(
       `UPDATE public.field_tracking_stops
        SET ended_at = $2,
            duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
@@ -246,7 +368,7 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
        WHERE id = $1`,
       [stop.id, capturedAt]
     );
-    await pool.query(
+    await db.query(
       `INSERT INTO public.field_tracking_stops
        (employee_id, session_id, latitude, longitude, started_at)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -256,7 +378,6 @@ async function closeOrUpdateStop(sessionId, employeeId, latitude, longitude, cap
 }
 
 async function getStatus(req) {
-  await expireSessions();
   const employee = await resolveEmployeeForUser(req);
   const result = await pool.query(
     `SELECT s.*
@@ -271,9 +392,17 @@ async function getStatus(req) {
 
 async function startSession(req) {
   const employee = await resolveEmployeeForUser(req);
-
-  await expireSessions();
-
+  await pool.query(
+    `UPDATE public.field_tracking_sessions
+     SET status = 'expired',
+         stop_reason = 'expired',
+         ended_at = expires_at,
+         updated_at = NOW()
+     WHERE employee_id = $1
+       AND status = 'active'
+       AND expires_at <= NOW()`,
+    [employee.id]
+  );
   const active = await pool.query(
     `SELECT id, started_at, expires_at
      FROM public.field_tracking_sessions
@@ -299,12 +428,11 @@ async function startSession(req) {
 
 async function stopSession(req, sessionId) {
   const employee = await resolveEmployeeForUser(req);
-  await expireSessions();
   const result = await pool.query(
     `UPDATE public.field_tracking_sessions
-     SET status = CASE WHEN status = 'expired' THEN 'expired' ELSE 'stopped' END,
-         stop_reason = CASE WHEN status = 'expired' THEN stop_reason ELSE 'manual' END,
-         ended_at = CASE WHEN status = 'expired' THEN ended_at ELSE NOW() END,
+     SET status = CASE WHEN status = 'expired' OR expires_at <= NOW() THEN 'expired' ELSE 'stopped' END,
+         stop_reason = CASE WHEN status = 'expired' OR expires_at <= NOW() THEN 'expired' ELSE 'manual' END,
+         ended_at = CASE WHEN status = 'expired' OR expires_at <= NOW() THEN expires_at ELSE NOW() END,
          updated_at = NOW()
      WHERE id = $1 AND employee_id = $2
      RETURNING *`,
@@ -351,66 +479,145 @@ async function stopSession(req, sessionId) {
 
 async function uploadPoints(req) {
   const employee = await resolveEmployeeForUser(req);
-  await expireSessions();
   const body = req.body;
   const points = Array.isArray(body.points) ? body.points : [body];
   if (!points.length) throw new ApiError(400, "At least one GPS point is required.");
 
-  const inserted = [];
-  for (const raw of points) {
-    const sessionId = Number(raw.session_id);
-    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
-      throw new ApiError(400, "A valid tracking session ID is required.");
+  const client = await pool.connect();
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    await client.query("SELECT pg_advisory_xact_lock($1, $2)", [GPS_POINT_WRITE_LOCK, 1]);
+
+    const sessions = new Map();
+    const validated = [];
+    for (const raw of points) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new ApiError(400, "Every GPS point must be an object.");
+      }
+      const sessionId = Number(raw.session_id);
+      if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+        throw new ApiError(400, "A valid tracking session ID is required.");
+      }
+      if (!sessions.has(sessionId)) {
+        const session = await client.query(
+          `SELECT id, started_at, expires_at, status
+           FROM public.field_tracking_sessions
+           WHERE id = $1 AND employee_id = $2`,
+          [sessionId, employee.id]
+        );
+        if (!session.rows[0]) throw new ApiError(403, "Tracking session not found.");
+        if (session.rows[0].status !== "active" ||
+            new Date(session.rows[0].expires_at).getTime() <= Date.now()) {
+          throw new ApiError(409, "This tracking session is stopped or expired.");
+        }
+        sessions.set(sessionId, session.rows[0]);
+      }
+
+      const session = sessions.get(sessionId);
+      const coords = validateCoordinates(raw.latitude, raw.longitude);
+      const accuracy = raw.accuracy_meters === undefined || raw.accuracy_meters === null
+        ? null
+        : Number(raw.accuracy_meters);
+      if (accuracy !== null && (!Number.isFinite(accuracy) || accuracy < 0)) {
+        throw new ApiError(400, "GPS accuracy is invalid.");
+      }
+      if (accuracy !== null && accuracy > 200) continue;
+
+      const capturedAt = raw.captured_at ? new Date(raw.captured_at) : new Date();
+      if (Number.isNaN(capturedAt.getTime())) throw new ApiError(400, "GPS timestamp is invalid.");
+      if (capturedAt.getTime() > new Date(session.expires_at).getTime() ||
+          capturedAt.getTime() < new Date(session.started_at).getTime()) {
+        throw new ApiError(409, "GPS point is outside the tracking session.");
+      }
+
+      const speed = raw.speed_mps == null ? null : Number(raw.speed_mps);
+      const heading = raw.heading_degrees == null ? null : Number(raw.heading_degrees);
+      if (speed !== null && (!Number.isFinite(speed) || speed < 0)) {
+        throw new ApiError(400, "GPS speed is invalid.");
+      }
+      if (heading !== null && (!Number.isFinite(heading) || heading < 0 || heading > 360)) {
+        throw new ApiError(400, "GPS heading is invalid.");
+      }
+      const devicePointId = raw.device_point_id == null || raw.device_point_id === ""
+        ? null
+        : String(raw.device_point_id);
+      if (devicePointId !== null && devicePointId.length > 128) {
+        throw new ApiError(400, "GPS point ID is invalid.");
+      }
+
+      validated.push({
+        sessionId,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        accuracy,
+        speed,
+        heading,
+        capturedAt: capturedAt.toISOString(),
+        devicePointId,
+      });
     }
-    const session = await pool.query(
-      `SELECT * FROM public.field_tracking_sessions
-       WHERE id = $1 AND employee_id = $2`,
-      [sessionId, employee.id]
+
+    validated.sort((left, right) =>
+      left.capturedAt.localeCompare(right.capturedAt) ||
+      String(left.devicePointId || "").localeCompare(String(right.devicePointId || ""))
     );
-    if (!session.rows[0]) throw new ApiError(403, "Tracking session not found.");
-    if (session.rows[0].status !== "active") {
-      throw new ApiError(409, "This tracking session is stopped or expired.");
+
+    const inserted = [];
+    const chunkSize = 100;
+    for (let offset = 0; offset < validated.length; offset += chunkSize) {
+      const chunk = validated.slice(offset, offset + chunkSize);
+      if (!chunk.length) continue;
+      const values = [];
+      const placeholders = chunk.map((point, index) => {
+        const base = index * 9;
+        values.push(
+          employee.id, point.sessionId, point.devicePointId, point.latitude,
+          point.longitude, point.accuracy, point.speed, point.heading, point.capturedAt
+        );
+        return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9})`;
+      });
+      const result = await client.query(
+        `INSERT INTO public.field_tracking_points
+         (employee_id, session_id, device_point_id, latitude, longitude,
+          accuracy_meters, speed_mps, heading_degrees, captured_at)
+         VALUES ${placeholders.join(",")}
+         ON CONFLICT DO NOTHING
+         RETURNING *`,
+        values
+      );
+      inserted.push(...result.rows);
     }
 
-    const coords = validateCoordinates(raw.latitude, raw.longitude);
-    const accuracy = raw.accuracy_meters === undefined ? null : Number(raw.accuracy_meters);
-    if (accuracy !== null && (!Number.isFinite(accuracy) || accuracy < 0)) {
-      throw new ApiError(400, "GPS accuracy is invalid.");
-    }
-    if (accuracy !== null && accuracy > 100) continue;
-
-    const capturedAt = raw.captured_at ? new Date(raw.captured_at) : new Date();
-    if (Number.isNaN(capturedAt.getTime())) throw new ApiError(400, "GPS timestamp is invalid.");
-    if (capturedAt.getTime() > new Date(session.rows[0].expires_at).getTime() ||
-        capturedAt.getTime() < new Date(session.rows[0].started_at).getTime()) {
-      throw new ApiError(409, "GPS point is outside the tracking session.");
-    }
-
-    const result = await pool.query(
-      `INSERT INTO public.field_tracking_points
-       (employee_id, session_id, device_point_id, latitude, longitude,
-        accuracy_meters, speed_mps, heading_degrees, captured_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-       ON CONFLICT DO NOTHING
-       RETURNING *`,
-      [
-        employee.id, sessionId, raw.device_point_id || null,
-        coords.latitude, coords.longitude, accuracy,
-        raw.speed_mps ?? null, raw.heading_degrees ?? null, capturedAt.toISOString(),
-      ]
+    inserted.sort((left, right) =>
+      new Date(left.captured_at).getTime() - new Date(right.captured_at).getTime() ||
+      Number(left.id) - Number(right.id)
     );
-    if (result.rows[0]) {
-      inserted.push(result.rows[0]);
+    for (const point of inserted) {
       await closeOrUpdateStop(
-        sessionId, employee.id, coords.latitude, coords.longitude, capturedAt.toISOString(), accuracy
+        client,
+        Number(point.session_id),
+        employee.id,
+        Number(point.latitude),
+        Number(point.longitude),
+        new Date(point.captured_at).toISOString(),
+        point.accuracy_meters == null ? null : Number(point.accuracy_meters)
       );
     }
+
+    await client.query("COMMIT");
+    transactionOpen = false;
+    return inserted;
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-  return inserted;
 }
 
 async function getHistory(req) {
-  await expireSessions();
   const employee = await resolveEmployeeForUser(req);
   const conditions = ["s.employee_id = $1"];
   const values = [employee.id];
@@ -437,7 +644,6 @@ async function getHistory(req) {
 }
 
 async function getRoute(req, sessionId) {
-  await expireSessions();
   if (isAdminView(req)) {
     const result = await pool.query(
       `SELECT p.* FROM public.field_tracking_points p
@@ -475,7 +681,6 @@ async function getRoute(req, sessionId) {
 }
 
 async function getStops(req, sessionId) {
-  await expireSessions();
   if (!sessionId) throw new ApiError(400, "Tracking session ID is required.");
   if (isAdminView(req)) {
     const result = await pool.query(
@@ -589,7 +794,6 @@ async function getAdminEmployees() {
 }
 
 async function getAdminLive(req) {
-  await expireSessions();
   const employeeIds = req.query.employee_ids
     ? String(req.query.employee_ids).split(",").map(Number).filter(Number.isSafeInteger)
     : null;
@@ -632,9 +836,59 @@ async function getAdminLive(req) {
   return hydrateDailyStatistics(result.rows);
 }
 
+async function getAdminLiveDashboard(req) {
+  const employeeIds = req.query.employee_ids
+    ? String(req.query.employee_ids).split(",").map(Number).filter(Number.isSafeInteger)
+    : null;
+  const values = [];
+  let filter = "";
+  if (employeeIds?.length) {
+    values.push(employeeIds);
+    filter = `AND s.employee_id = ANY($1::bigint[])`;
+  }
+  const result = await pool.query(
+    `SELECT s.id AS session_id, s.started_at, s.expires_at, s.status,
+            e.id AS employee_id, e.employee_name, e.employee_code,
+            p.latitude, p.longitude, p.accuracy_meters, p.captured_at,
+            (
+              SELECT COALESCE(
+                json_agg(json_build_object(
+                  'latitude', sp.latitude,
+                  'longitude', sp.longitude,
+                  'started_at', sp.started_at,
+                  'ended_at', sp.ended_at,
+                  'duration_seconds', sp.duration_seconds
+                ) ORDER BY sp.started_at),
+                '[]'::json
+              )
+              FROM public.field_tracking_stops sp
+              WHERE sp.session_id = s.id
+                AND sp.duration_seconds >= ${STOP_MINIMUM_SECONDS}
+            ) AS stops
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id = s.employee_id
+     LEFT JOIN LATERAL (
+       SELECT latitude, longitude, accuracy_meters, captured_at
+       FROM public.field_tracking_points
+       WHERE session_id = s.id
+       ORDER BY captured_at DESC, id DESC
+       LIMIT 1
+     ) p ON TRUE
+     WHERE s.status = 'active'
+       AND s.expires_at > NOW()
+       ${filter}
+     ORDER BY e.employee_name`,
+    values
+  );
+  const employees = result.rows;
+  return {
+    has_active_tracking: employees.length > 0,
+    employees,
+  };
+}
+
 
 async function getAdminHistory(req) {
-  await expireSessions();
   const conditions = [];
   const values = [];
   if (req.query.employee_id) {
@@ -678,8 +932,11 @@ function parseUtcDay(dateValue) {
 }
 
 async function getDailyMapData(req) {
+  if (req.query.since_point_id !== undefined) {
+    return getDailyMapDelta(req);
+  }
+
   const day = parseUtcDay(req.query.date);
-  await expireSessions();
 
   const values = [day.start, day.end];
   let employeeFilter = "";
@@ -717,7 +974,12 @@ async function getDailyMapData(req) {
     values
   );
   if (!sessionsResult.rows.length) {
-    return { date: day.date, employees: [] };
+    return {
+      date: day.date,
+      employees: [],
+      sync_cursor: "0",
+      sync_at: new Date().toISOString(),
+    };
   }
 
   const sessionIds = sessionsResult.rows.map((row) => row.id);
@@ -763,6 +1025,10 @@ async function getDailyMapData(req) {
       [sessionIds, day.start, day.end]
     ),
   ]);
+  const syncCursor = pointsResult.rows.reduce(
+    (maximum, point) => BigInt(point.id) > maximum ? BigInt(point.id) : maximum,
+    0n
+  ).toString();
 
   const pointsBySession = new Map();
   for (const point of pointsResult.rows) {
@@ -874,7 +1140,209 @@ async function getDailyMapData(req) {
     return employee;
   });
 
-  return { date: day.date, employees };
+  const stopAreaEntries = await Promise.all(employees.flatMap((employee) =>
+    employee.sessions.flatMap((session) => session.stops.map(async (stop) => [
+      `${session.session_id}:${stop.id}`,
+      await getStopArea(stop.latitude, stop.longitude),
+    ]))
+  ));
+  const stopAreas = new Map(stopAreaEntries);
+  const employeesWithStopAreas = employees.map((employee) => ({
+    ...employee,
+    sessions: employee.sessions.map((session) => ({
+      ...session,
+      stops: session.stops.map((stop) => ({
+        ...stop,
+        area_name: stopAreas.get(`${session.session_id}:${stop.id}`) || null,
+      })),
+    })),
+  }));
+
+  return {
+    date: day.date,
+    employees: employeesWithStopAreas,
+    sync_cursor: syncCursor,
+    sync_at: new Date().toISOString(),
+  };
+}
+
+async function getDailyMapDelta(req) {
+  const day = parseUtcDay(req.query.date);
+  const cursor = String(req.query.since_point_id);
+  if (!/^\d+$/.test(cursor)) throw new ApiError(400, "A valid GPS synchronization cursor is required.");
+  const previousSyncAt = new Date(String(req.query.updated_after || ""));
+  if (Number.isNaN(previousSyncAt.getTime())) {
+    throw new ApiError(400, "A valid tracking synchronization timestamp is required.");
+  }
+  const updatedAfter = new Date(previousSyncAt.getTime() - 2 * 60 * 1000).toISOString();
+  const syncAt = new Date().toISOString();
+  const values = [day.start, day.end];
+  let employeeFilter = "";
+  if (isAdminView(req)) {
+    const rawEmployeeIds = req.query.employee_ids ?? req.query.employee_id;
+    if (rawEmployeeIds !== undefined && String(rawEmployeeIds).trim() !== "") {
+      const employeeIds = [...new Set(String(rawEmployeeIds).split(",").map((value) => {
+        const id = Number(value.trim());
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          throw new ApiError(400, "Employee filters must contain valid employee IDs.");
+        }
+        return id;
+      }))];
+      values.push(employeeIds);
+      employeeFilter = `AND s.employee_id = ANY($${values.length}::bigint[])`;
+    }
+  } else {
+    const employee = await resolveEmployeeForUser(req);
+    values.push(employee.id);
+    employeeFilter = `AND s.employee_id = $${values.length}`;
+  }
+
+  const sessionsResult = await pool.query(
+    `SELECT s.id, s.employee_id, s.started_at, s.ended_at, s.expires_at,
+            s.status, s.stop_reason,
+            e.employee_name, e.employee_code,
+            GREATEST(s.started_at, $1::timestamptz) AS day_started_at,
+            LEAST(COALESCE(s.ended_at, s.expires_at), $2::timestamptz) AS day_ended_at
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id = s.employee_id
+     WHERE s.started_at < $2::timestamptz
+       AND COALESCE(s.ended_at, s.expires_at) > $1::timestamptz
+       ${employeeFilter}
+     ORDER BY e.employee_name, s.started_at, s.id`,
+    values
+  );
+  if (!sessionsResult.rows.length) {
+    return {
+      date: day.date,
+      incremental: true,
+      employees: [],
+      sync_cursor: cursor,
+      sync_at: syncAt,
+    };
+  }
+
+  const sessionIds = sessionsResult.rows.map((row) => row.id);
+  const cursorParameter = 4;
+  const updatedAfterParameter = 5;
+  const [pointsResult, stopsResult, leadsResult] = await Promise.all([
+    pool.query(
+      `SELECT *
+       FROM public.field_tracking_points
+       WHERE session_id = ANY($1::bigint[])
+         AND captured_at >= $2::timestamptz
+         AND captured_at < $3::timestamptz
+         AND id > $${cursorParameter}::bigint
+       ORDER BY session_id, captured_at, id`,
+      [sessionIds, day.start, day.end, cursor]
+    ),
+    pool.query(
+      `SELECT s.*,
+              latest.last_point_at,
+              (s.started_at >= $2::timestamptz AND s.started_at < $3::timestamptz) AS started_on_date,
+              GREATEST(0, EXTRACT(EPOCH FROM (
+                LEAST(COALESCE(s.ended_at, latest.last_point_at, $3::timestamptz), $3::timestamptz)
+                - GREATEST(s.started_at, $2::timestamptz)
+              ))::int) AS day_duration_seconds
+       FROM public.field_tracking_stops s
+       LEFT JOIN LATERAL (
+         SELECT MAX(p.captured_at) AS last_point_at
+         FROM public.field_tracking_points p
+         WHERE p.session_id = s.session_id
+       ) latest ON TRUE
+       WHERE s.session_id = ANY($1::bigint[])
+         AND s.started_at < $3::timestamptz
+         AND COALESCE(s.ended_at, latest.last_point_at, s.started_at) > $2::timestamptz
+         AND s.duration_seconds >= $4
+         AND s.updated_at >= $${updatedAfterParameter}::timestamptz
+       ORDER BY s.session_id, s.started_at, s.id`,
+      [sessionIds, day.start, day.end, STOP_MINIMUM_SECONDS, updatedAfter]
+    ),
+    pool.query(
+      `SELECT l.*, e.employee_name, e.employee_code
+       FROM public.field_tracking_leads l
+       JOIN public.employees e ON e.id = l.employee_id
+       WHERE l.tracking_session_id = ANY($1::bigint[])
+         AND l.submitted_at >= $2::timestamptz
+         AND l.submitted_at < $3::timestamptz
+         AND l.updated_at >= $4::timestamptz
+       ORDER BY l.submitted_at, l.id`,
+      [sessionIds, day.start, day.end, updatedAfter]
+    ),
+  ]);
+  const nextCursor = pointsResult.rows.reduce(
+    (maximum, point) => BigInt(point.id) > maximum ? BigInt(point.id) : maximum,
+    BigInt(cursor)
+  ).toString();
+
+  const pointsBySession = new Map();
+  for (const point of pointsResult.rows) {
+    const key = String(point.session_id);
+    if (!pointsBySession.has(key)) pointsBySession.set(key, []);
+    pointsBySession.get(key).push(point);
+  }
+  const stopsBySession = new Map();
+  for (const stop of stopsResult.rows) {
+    const key = String(stop.session_id);
+    if (!stopsBySession.has(key)) stopsBySession.set(key, []);
+    stopsBySession.get(key).push(stop);
+  }
+  const leadsBySession = new Map();
+  for (const lead of leadsResult.rows) {
+    const key = String(lead.tracking_session_id);
+    if (!leadsBySession.has(key)) leadsBySession.set(key, []);
+    leadsBySession.get(key).push(lead);
+  }
+
+  const employeesById = new Map();
+  for (const row of sessionsResult.rows) {
+    const employeeKey = String(row.employee_id);
+    if (!employeesById.has(employeeKey)) {
+      employeesById.set(employeeKey, {
+        employee_id: Number(row.employee_id),
+        employee_name: row.employee_name,
+        employee_code: row.employee_code,
+        sessions: [],
+      });
+    }
+    const sessionKey = String(row.id);
+    employeesById.get(employeeKey).sessions.push({
+      session_id: Number(row.id),
+      started_at: row.started_at,
+      ended_at: row.ended_at,
+      expires_at: row.expires_at,
+      status: row.status,
+      stop_reason: row.stop_reason,
+      day_started_at: row.day_started_at,
+      day_ended_at: row.day_ended_at,
+      points: pointsBySession.get(sessionKey) || [],
+      stops: stopsBySession.get(sessionKey) || [],
+      leads: leadsBySession.get(sessionKey) || [],
+    });
+  }
+
+  const stopEntries = [...stopsBySession.values()].flat();
+  const stopAreas = await Promise.all(stopEntries.map(async (stop) => [
+    String(stop.id),
+    await getStopArea(stop.latitude, stop.longitude),
+  ]));
+  const stopAreaById = new Map(stopAreas);
+  const employees = [...employeesById.values()].map((employee) => ({
+    ...employee,
+    sessions: employee.sessions.map((session) => ({
+      ...session,
+      stops: session.stops.map((stop) => ({
+        ...stop,
+        area_name: stopAreaById.get(String(stop.id)) || null,
+      })),
+    })),
+  }));
+  return {
+    date: day.date,
+    incremental: true,
+    employees,
+    sync_cursor: nextCursor,
+    sync_at: syncAt,
+  };
 }
 
 async function validateLeadPhoto(file) {
@@ -1318,6 +1786,7 @@ async function exportReport(req) {
 }
 
 module.exports = {
+  startSessionExpiryJob,
   getStatus,
   startSession,
   stopSession,
@@ -1326,6 +1795,7 @@ module.exports = {
   getRoute,
   getStops,
   getAdminLive,
+  getAdminLiveDashboard,
     getAdminActiveStatus,
   getAdminEmployees,
   getAdminHistory,

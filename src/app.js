@@ -5,6 +5,7 @@ const helmet = require("helmet");
 const { getConfig } = require("./config/env");
 const config = getConfig();
 const pool = require("./config/db");
+const fieldTrackingService = require("./services/field-tracking.service");
 const createApiRoutes = require("./routes");
 const ApiResponse = require("./utils/ApiResponse");
 const notFoundMiddleware = require("./middlewares/not-found.middleware");
@@ -123,10 +124,12 @@ app.use(errorMiddleware);
 
 async function start() {
   await pool.query("SELECT 1");
+  const stopExpiryCleanup = await fieldTrackingService.startSessionExpiryJob();
   const server = app.listen(config.port, () => {
   });
 
   const shutdown = () => {
+    stopExpiryCleanup();
     server.close(async () => {
       await pool.end();
       process.exitCode = 0;

@@ -150,6 +150,13 @@ router.get("/admin/live",
     catch (error) { handleError(res, error); }
   });
 
+router.get("/admin/live-dashboard",
+  authorizePermission("live_tracking.view_all"),
+  async (req, res) => {
+    try { send(res, await fieldTracking.getAdminLiveDashboard(req), "Live dashboard fetched."); }
+    catch (error) { handleError(res, error); }
+  });
+
   
 
 router.get("/admin/history",

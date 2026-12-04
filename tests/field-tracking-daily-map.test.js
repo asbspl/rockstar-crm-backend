@@ -2,7 +2,10 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
 const pool = require("../src/config/db");
-const { getDailyMapData } = require("../src/services/field-tracking.service");
+const {
+  getDailyMapData,
+  getAdminLiveDashboard,
+} = require("../src/services/field-tracking.service");
 
 function createDailyFixtures() {
   const date = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -33,6 +36,7 @@ function createDailyFixtures() {
 
 function mockDailyMapQueries(fixtures, employeeId = null, calls = []) {
   const originalQuery = pool.query;
+  const originalFetch = global.fetch;
   pool.query = async (sql, values = []) => {
     calls.push({ sql, values });
     if (sql.includes("FROM public.users u")) {
@@ -48,7 +52,12 @@ function mockDailyMapQueries(fixtures, employeeId = null, calls = []) {
       };
     }
     if (sql.includes("FROM public.field_tracking_points") && sql.includes("captured_at >=")) {
-      return { rows: fixtures.points.filter((point) => values[0].includes(point.session_id)) };
+      return {
+        rows: fixtures.points.filter((point) =>
+          values[0].includes(point.session_id) &&
+          (!sql.includes("id > $4") || Number(point.id) > Number(values[3]))
+        ),
+      };
     }
     if (sql.includes("FROM public.field_tracking_stops s")) {
       return { rows: fixtures.stops.filter((stop) => values[0].includes(stop.session_id)) };
@@ -58,8 +67,16 @@ function mockDailyMapQueries(fixtures, employeeId = null, calls = []) {
     }
     return { rows: [] };
   };
+  global.fetch = async (input) => {
+    const latitude = Number(new URL(input).searchParams.get("lat"));
+    const address = latitude === 18.5
+      ? { suburb: "Wagholi", city: "Pune" }
+      : { city: "Pune", state: "Maharashtra" };
+    return { ok: true, json: async () => ({ address, display_name: "Pune, India" }) };
+  };
   return () => {
     pool.query = originalQuery;
+    global.fetch = originalFetch;
   };
 }
 
@@ -85,7 +102,12 @@ test("daily map groups multiple sessions by employee without joining route segme
     assert.equal(employeeOne.summary.stop_duration_seconds, 600);
     assert.equal(employeeOne.summary.lead_count, 1);
     assert.ok(employeeOne.summary.distance_km < 0.03);
-    assert.equal(data.employees.find((employee) => employee.employee_id === 2).sessions[0].stops[0].id, 302);
+    assert.equal(employeeOne.sessions[0].stops[0].latitude, 18.5);
+    assert.equal(employeeOne.sessions[0].stops[0].longitude, 73.8);
+    assert.equal(employeeOne.sessions[0].stops[0].area_name, "Wagholi, Pune");
+    const employeeTwoStop = data.employees.find((employee) => employee.employee_id === 2).sessions[0].stops[0];
+    assert.equal(employeeTwoStop.id, 302);
+    assert.equal(employeeTwoStop.area_name, "Pune");
     const pointQuery = calls.find(({ sql }) => sql.includes("captured_at >="));
     const stopQuery = calls.find(({ sql }) => sql.includes("FROM public.field_tracking_stops s"));
     const leadQuery = calls.find(({ sql }) => sql.includes("FROM public.field_tracking_leads l"));
@@ -134,5 +156,63 @@ test("daily map constrains non-admin requests to the authenticated employee", as
     assert.equal(sessionQuery.values[2], 1);
   } finally {
     restore();
+  }
+});
+
+test("daily map returns only points newer than the cursor and overlaps mutable records", async () => {
+  const fixtures = createDailyFixtures();
+  const calls = [];
+  fixtures.stops[0].updated_at = "2024-01-01T00:00:00.000Z";
+  fixtures.leads[0].updated_at = "2024-01-01T00:00:00.000Z";
+  const restore = mockDailyMapQueries(fixtures, null, calls);
+  try {
+    const data = await getDailyMapData({
+      auth: { permissions: ["live_tracking.view_all"] },
+      query: {
+        date: fixtures.date,
+        since_point_id: "2",
+        updated_after: "2024-01-01T00:00:00.000Z",
+      },
+    });
+
+    assert.equal(data.incremental, true);
+    assert.deepEqual(data.employees.flatMap((employee) =>
+      employee.sessions.flatMap((session) => session.points.map((point) => point.id))
+    ), [3, 4, 5, 6]);
+    assert.equal(data.sync_cursor, "6");
+    const changedStop = data.employees
+      .flatMap((employee) => employee.sessions.flatMap((session) => session.stops))
+      .find((stop) => stop.id === 301);
+    assert.equal(changedStop.latitude, 18.5);
+    assert.equal(changedStop.longitude, 73.8);
+    const pointQuery = calls.find(({ sql }) => sql.includes("id > $4"));
+    const stopQuery = calls.find(({ sql }) => sql.includes("FROM public.field_tracking_stops s"));
+    const leadQuery = calls.find(({ sql }) => sql.includes("FROM public.field_tracking_leads l"));
+    assert.equal(pointQuery.values[3], "2");
+    assert.match(stopQuery.sql, /s\.updated_at >= \$5::timestamptz/);
+    assert.match(leadQuery.sql, /l\.updated_at >= \$4::timestamptz/);
+    assert.equal(stopQuery.values[4], "2023-12-31T23:58:00.000Z");
+  } finally {
+    restore();
+  }
+});
+
+test("admin live dashboard returns active locations in one query", async () => {
+  const originalQuery = pool.query;
+  const calls = [];
+  const employee = { session_id: 7, employee_id: 3, latitude: 18.5, longitude: 73.8 };
+  pool.query = async (sql) => {
+    calls.push(sql);
+    return { rows: [employee] };
+  };
+  try {
+    const data = await getAdminLiveDashboard({
+      query: {},
+    });
+    assert.equal(data.has_active_tracking, true);
+    assert.deepEqual(data.employees, [employee]);
+    assert.equal(calls.length, 1);
+  } finally {
+    pool.query = originalQuery;
   }
 });
