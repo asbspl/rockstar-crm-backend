@@ -108,6 +108,20 @@ router.get("/daily-map",
     catch (error) { handleError(res, error); }
   });
 
+  router.get("/daily-map/matched-routes",
+  authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
+  async (req, res) => {
+    try {
+      send(
+        res,
+        await fieldTracking.getDailyMatchedRoutes(req),
+        "Daily road-matched routes fetched."
+      );
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
 router.get("/routes/:sessionId",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
   async (req, res) => {

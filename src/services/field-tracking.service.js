@@ -8,7 +8,11 @@ const PRIVATE_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-track
 const LEGACY_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-tracking");
 
 const SESSION_LIMIT_MS = 10 * 60 * 60 * 1000;
-const STOP_RADIUS_METERS = 75;
+const SESSION_START_TIMESTAMP_TOLERANCE_MS = 5000;
+const configuredStopRadius = Number(process.env.FIELD_TRACKING_STOP_RADIUS_METERS || 75);
+const STOP_RADIUS_METERS = Number.isFinite(configuredStopRadius)
+  ? Math.min(250, Math.max(10, configuredStopRadius))
+  : 75;
 const GPS_POINT_WRITE_LOCK = 741923;
 const SESSION_CLEANUP_LOCK = 741924;
 const STOP_AREA_CACHE_MAX_SIZE = 2000;
@@ -16,7 +20,7 @@ const STOP_AREA_CACHE_SUCCESS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STOP_AREA_CACHE_FAILURE_TTL_MS = 5 * 60 * 1000;
 const configuredStopMinutes = Number(process.env.FIELD_TRACKING_STOP_MINUTES || 10);
 const STOP_MINIMUM_SECONDS = (Number.isFinite(configuredStopMinutes)
-  ? Math.min(15, Math.max(10, configuredStopMinutes))
+  ? Math.min(240, Math.max(1, configuredStopMinutes))
   : 10) * 60;
 const stopAreaCache = new Map();
 const stopAreaLookups = new Map();
@@ -310,8 +314,8 @@ async function hydrateDailyStatistics(rows) {
   });
 }
 
-async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude, capturedAt, accuracy) {
-  if (accuracy !== null && accuracy > 200) return;
+async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude, capturedAt, accuracy, pointId) {
+  if (accuracy !== null && accuracy > 100) return;
   const open = await db.query(
     `SELECT * FROM public.field_tracking_stops
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL
@@ -360,19 +364,70 @@ async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude,
       [stop.id, capturedAt]
     );
   } else {
+    const previousPoint = await db.query(
+      `SELECT latitude, longitude, captured_at, accuracy_meters
+       FROM public.field_tracking_points
+      WHERE session_id = $1
+        AND (
+          captured_at < $2::timestamptz
+          OR (captured_at = $2::timestamptz AND id < $3)
+        )
+       ORDER BY captured_at DESC, id DESC
+       LIMIT 1`,
+      [sessionId, capturedAt, pointId]
+    );
+    const previous = previousPoint.rows[0];
+    const previousAccuracy = previous?.accuracy_meters == null
+      ? 25
+      : Number(previous.accuracy_meters);
+    const previousOutsideRadius = previous
+      ? haversineMeters(
+        Number(stop.latitude),
+        Number(stop.longitude),
+        Number(previous.latitude),
+        Number(previous.longitude)
+      ) > STOP_RADIUS_METERS + Math.min(50, Math.max(0, previousAccuracy))
+      : false;
+    const timeOutsideSeconds = previous
+      ? (new Date(capturedAt).getTime() -
+         new Date(previous.captured_at).getTime()) / 1000
+      : 0;
+    if (
+      !previous ||
+      (previous.accuracy_meters !== null &&
+        Number(previous.accuracy_meters) > 100) ||
+      new Date(previous.captured_at).getTime() <= new Date(stop.started_at).getTime() ||
+      !previousOutsideRadius ||
+      timeOutsideSeconds < 30
+    ) {
+      return;
+    }
+
+    const endedAt = new Date(previous.captured_at).toISOString();
     await db.query(
       `UPDATE public.field_tracking_stops
        SET ended_at = $2,
            duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
+           stop_status = CASE
+             WHEN EXTRACT(EPOCH FROM ($2::timestamptz - started_at)) >= $3
+             THEN 'confirmed' ELSE 'candidate' END,
+           stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
            updated_at = NOW()
        WHERE id = $1`,
-      [stop.id, capturedAt]
+      [stop.id, endedAt, STOP_MINIMUM_SECONDS]
     );
     await db.query(
       `INSERT INTO public.field_tracking_stops
-       (employee_id, session_id, latitude, longitude, started_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [employeeId, sessionId, latitude, longitude, capturedAt]
+       (employee_id, session_id, latitude, longitude, accuracy_meters, started_at, stop_date, stop_status)
+       VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'UTC')::date, 'candidate')`,
+      [
+        employeeId,
+        sessionId,
+        Number(previous.latitude),
+        Number(previous.longitude),
+        previous.accuracy_meters == null ? null : Number(previous.accuracy_meters),
+        endedAt,
+      ]
     );
   }
 }
@@ -438,11 +493,6 @@ async function stopSession(req, sessionId) {
      RETURNING *`,
     [sessionId, employee.id]
   );
-  await pool.query(
-    `DELETE FROM public.field_tracking_stops
-     WHERE session_id=$1 AND employee_id=$2 AND duration_seconds < $3`,
-    [sessionId, employee.id, STOP_MINIMUM_SECONDS]
-  );
   if (!result.rows[0]) throw new ApiError(403, "Tracking session not found.");
 
   await pool.query(
@@ -473,6 +523,11 @@ async function stopSession(req, sessionId) {
          updated_at = NOW()
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL`,
     [sessionId, employee.id, new Date().toISOString(), STOP_MINIMUM_SECONDS]
+  );
+  await pool.query(
+    `DELETE FROM public.field_tracking_stops
+     WHERE session_id=$1 AND employee_id=$2 AND duration_seconds < $3`,
+    [sessionId, employee.id, STOP_MINIMUM_SECONDS]
   );
   return result.rows[0];
 }
@@ -508,6 +563,15 @@ async function uploadPoints(req) {
           [sessionId, employee.id]
         );
         if (!session.rows[0]) throw new ApiError(403, "Tracking session not found.");
+        console.log("FIELD TRACKING SESSION DEBUG:", {
+  requestedSessionId: sessionId,
+  authenticatedEmployeeId: employee.id,
+  databaseSession: session.rows[0],
+  nodeCurrentTime: new Date().toISOString(),
+  nodeCurrentTimeMs: Date.now(),
+  expiryTime: new Date(session.rows[0].expires_at).toISOString(),
+  isExpired: new Date(session.rows[0].expires_at).getTime() <= Date.now(),
+});
         if (session.rows[0].status !== "active" ||
             new Date(session.rows[0].expires_at).getTime() <= Date.now()) {
           throw new ApiError(409, "This tracking session is stopped or expired.");
@@ -523,14 +587,29 @@ async function uploadPoints(req) {
       if (accuracy !== null && (!Number.isFinite(accuracy) || accuracy < 0)) {
         throw new ApiError(400, "GPS accuracy is invalid.");
       }
-      if (accuracy !== null && accuracy > 200) continue;
-
       const capturedAt = raw.captured_at ? new Date(raw.captured_at) : new Date();
       if (Number.isNaN(capturedAt.getTime())) throw new ApiError(400, "GPS timestamp is invalid.");
-      if (capturedAt.getTime() > new Date(session.expires_at).getTime() ||
-          capturedAt.getTime() < new Date(session.started_at).getTime()) {
-        throw new ApiError(409, "GPS point is outside the tracking session.");
-      }
+const capturedAtMs = capturedAt.getTime();
+const sessionStartedAtMs = new Date(session.started_at).getTime();
+const sessionExpiresAtMs = new Date(session.expires_at).getTime();
+
+// GPS points captured after session expiry are never accepted.
+if (capturedAtMs > sessionExpiresAtMs) {
+  throw new ApiError(409, "GPS point is outside the tracking session.");
+}
+
+// Allow a maximum 5-second device timestamp difference
+// immediately before tracking session starts.
+if (capturedAtMs < sessionStartedAtMs) {
+  const earlyByMs = sessionStartedAtMs - capturedAtMs;
+
+  if (earlyByMs > SESSION_START_TIMESTAMP_TOLERANCE_MS) {
+    throw new ApiError(409, "GPS point is outside the tracking session.");
+  }
+
+  // Normalize the initial GPS timestamp to session start.
+  capturedAt.setTime(sessionStartedAtMs);
+}
 
       const speed = raw.speed_mps == null ? null : Number(raw.speed_mps);
       const heading = raw.heading_degrees == null ? null : Number(raw.heading_degrees);
@@ -602,7 +681,8 @@ async function uploadPoints(req) {
         Number(point.latitude),
         Number(point.longitude),
         new Date(point.captured_at).toISOString(),
-        point.accuracy_meters == null ? null : Number(point.accuracy_meters)
+        point.accuracy_meters == null ? null : Number(point.accuracy_meters),
+        Number(point.id)
       );
     }
 
@@ -929,6 +1009,576 @@ function parseUtcDay(dateValue) {
   }
   const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
   return { date, start: start.toISOString(), end: end.toISOString() };
+}
+
+
+const FIELD_TRACKING_OSRM_URL =
+  process.env.FIELD_TRACKING_OSRM_URL ||
+  "https://router.project-osrm.org";
+
+const FIELD_TRACKING_MATCH_TIMEOUT_MS = 15000;
+const FIELD_TRACKING_MATCH_MAX_POINTS = 100;
+const FIELD_TRACKING_MATCH_MAX_GAP_SECONDS = 120;
+const FIELD_TRACKING_MATCH_MAX_SPEED_MPS = 55;
+const FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS = 50;
+const FIELD_TRACKING_MIN_MATCH_CONFIDENCE = Number(
+  process.env.FIELD_TRACKING_MIN_MATCH_CONFIDENCE || 0.5
+);
+
+// Road matching cache - process local, no database/schema changes.
+const FIELD_TRACKING_ROUTE_CACHE_TTL_MS = 5 * 60 * 1000;
+const FIELD_TRACKING_ROUTE_FAILURE_CACHE_TTL_MS = 20 * 1000;
+const FIELD_TRACKING_ROUTE_CACHE_MAX_ENTRIES = 500;
+
+const fieldTrackingRouteCache = new Map();
+const fieldTrackingRouteInFlight = new Map();
+const FIELD_TRACKING_MATCH_CHUNK_CACHE_MAX_ENTRIES = 2000;
+const fieldTrackingMatchChunkCache = new Map();
+const fieldTrackingMatchChunkInFlight = new Map();
+
+const FIELD_TRACKING_OSRM_MAX_CONCURRENT = 2;
+const FIELD_TRACKING_OSRM_MAX_QUEUE = 20;
+
+let activeOsrmRequests = 0;
+const osrmRequestQueue = [];
+
+function runOsrmWithLimit(task) {
+  return new Promise((resolve, reject) => {
+    const execute = () => {
+      activeOsrmRequests++;
+
+      Promise.resolve()
+        .then(task)
+        .then(resolve, reject)
+        .finally(() => {
+          activeOsrmRequests--;
+
+          const next = osrmRequestQueue.shift();
+          if (next) next();
+        });
+    };
+
+    if (activeOsrmRequests < FIELD_TRACKING_OSRM_MAX_CONCURRENT) {
+      execute();
+    } else if (
+      osrmRequestQueue.length < FIELD_TRACKING_OSRM_MAX_QUEUE
+    ) {
+      osrmRequestQueue.push(execute);
+    } else {
+      reject(new Error("OSRM request queue is full."));
+    }
+  });
+}
+
+function getRoutePointsSignature(points) {
+  return crypto.createHash("sha256")
+    .update(points.map((point) => [
+      point.id,
+      point.latitude,
+      point.longitude,
+      point.accuracy_meters,
+      point.captured_at,
+    ].join(":")).join("|"))
+    .digest("hex");
+}
+
+async function getCachedSessionRoadRoute(sessionId, points) {
+  const cacheKey = String(sessionId);
+  const signature = getRoutePointsSignature(points);
+  const cached = fieldTrackingRouteCache.get(cacheKey);
+
+  if (
+    cached &&
+    cached.signature === signature &&
+    cached.expiresAt > Date.now()
+  ) {
+    return cached.result;
+  }
+
+  const requestKey = `${cacheKey}:${signature}`;
+  const existingRequest = fieldTrackingRouteInFlight.get(requestKey);
+
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const request = matchSessionRoadRoute(points)
+    .then((result) => {
+      const ttl = result.match_status === "matched"
+        ? FIELD_TRACKING_ROUTE_CACHE_TTL_MS
+        : FIELD_TRACKING_ROUTE_FAILURE_CACHE_TTL_MS;
+
+      fieldTrackingRouteCache.set(cacheKey, {
+        signature,
+        result,
+        expiresAt: Date.now() + ttl,
+      });
+
+      while (
+        fieldTrackingRouteCache.size >
+        FIELD_TRACKING_ROUTE_CACHE_MAX_ENTRIES
+      ) {
+        const oldestKey = fieldTrackingRouteCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        fieldTrackingRouteCache.delete(oldestKey);
+      }
+
+      return result;
+    })
+    .finally(() => {
+      fieldTrackingRouteInFlight.delete(requestKey);
+    });
+
+  fieldTrackingRouteInFlight.set(requestKey, request);
+
+  return request;
+}
+
+function splitPointsForRoadMatching(points) {
+  const chunks = [];
+  let current = [];
+  let matchablePointCount = 0;
+
+  const flushCurrent = () => {
+    if (current.length >= 2) {
+      chunks.push(current);
+      matchablePointCount += current.length;
+    }
+    current = [];
+  };
+
+  for (const point of points) {
+    const latitude = Number(point.latitude);
+    const longitude = Number(point.longitude);
+    const capturedAt = new Date(point.captured_at).getTime();
+    const accuracy = point.accuracy_meters == null
+      ? null
+      : Number(point.accuracy_meters);
+    if (
+      !Number.isFinite(latitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      !Number.isFinite(longitude) ||
+      longitude < -180 ||
+      longitude > 180 ||
+      !Number.isFinite(capturedAt) ||
+      (accuracy !== null && (
+        !Number.isFinite(accuracy) ||
+        accuracy < 0 ||
+        accuracy > FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS
+      ))
+    ) {
+      flushCurrent();
+      continue;
+    }
+
+    const previous = current[current.length - 1];
+    if (previous) {
+      const gapSeconds = (
+        capturedAt - new Date(previous.captured_at).getTime()
+      ) / 1000;
+      const distanceMeters = haversineMeters(
+        Number(previous.latitude),
+        Number(previous.longitude),
+        latitude,
+        longitude
+      );
+      if (
+        gapSeconds <= 0 ||
+        gapSeconds > FIELD_TRACKING_MATCH_MAX_GAP_SECONDS ||
+        distanceMeters / gapSeconds > FIELD_TRACKING_MATCH_MAX_SPEED_MPS ||
+        current.length >= FIELD_TRACKING_MATCH_MAX_POINTS
+      ) {
+        flushCurrent();
+      }
+    }
+    current.push(point);
+  }
+
+  flushCurrent();
+
+  return { chunks, matchablePointCount };
+}
+
+async function requestOsrmMatchedChunk(points) {
+  const coordinates = points
+    .map((point) => `${Number(point.longitude)},${Number(point.latitude)}`)
+    .join(";");
+
+  const timestamps = points
+    .map((point) => Math.floor(new Date(point.captured_at).getTime() / 1000))
+    .join(";");
+
+  const radiuses = points
+    .map((point) => {
+      const accuracy = point.accuracy_meters == null
+        ? 25
+        : Number(point.accuracy_meters);
+
+      return Math.min(
+        FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS,
+        Math.max(5, accuracy)
+      );
+    })
+    .join(";");
+
+  const url = new URL(
+    `/match/v1/driving/${coordinates}`,
+    FIELD_TRACKING_OSRM_URL
+  );
+
+  url.searchParams.set("geometries", "geojson");
+  url.searchParams.set("overview", "full");
+  url.searchParams.set("steps", "false");
+  url.searchParams.set("timestamps", timestamps);
+  url.searchParams.set("radiuses", radiuses);
+  url.searchParams.set("gaps", "split");
+  url.searchParams.set("tidy", "false");
+
+  return runOsrmWithLimit(async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      FIELD_TRACKING_MATCH_TIMEOUT_MS
+    );
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const error = new Error(`OSRM returned HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+
+      const result = await response.json();
+      if (result.code !== "Ok" || !Array.isArray(result.matchings)) return [];
+
+      return result.matchings
+        .filter((matching) =>
+          matching.geometry?.type === "LineString" &&
+          Array.isArray(matching.geometry.coordinates) &&
+          matching.geometry.coordinates.length >= 2 &&
+          matching.geometry.coordinates.every((coordinate) =>
+            Array.isArray(coordinate) &&
+            Number.isFinite(Number(coordinate[0])) &&
+            Number(coordinate[0]) >= -180 &&
+            Number(coordinate[0]) <= 180 &&
+            Number.isFinite(Number(coordinate[1])) &&
+            Number(coordinate[1]) >= -90 &&
+            Number(coordinate[1]) <= 90
+          )
+        )
+        .map((matching) => ({
+          coordinates: matching.geometry.coordinates.map((coordinate) => [
+              Number(coordinate[0]),
+              Number(coordinate[1]),
+          ]),
+          confidence: Number(matching.confidence),
+        }))
+        .filter((matching) =>
+          matching.coordinates.length >= 2 &&
+          Number.isFinite(matching.confidence) &&
+          matching.confidence >= 0 &&
+          matching.confidence <= 1
+        );
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+}
+
+function cacheOsrmMatchedChunk(signature, value) {
+  fieldTrackingMatchChunkCache.set(signature, value);
+  while (fieldTrackingMatchChunkCache.size > FIELD_TRACKING_MATCH_CHUNK_CACHE_MAX_ENTRIES) {
+    const oldestKey = fieldTrackingMatchChunkCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    fieldTrackingMatchChunkCache.delete(oldestKey);
+  }
+}
+
+async function getCachedOsrmMatchedChunk(points) {
+  const signature = getRoutePointsSignature(points);
+  const cached = fieldTrackingMatchChunkCache.get(signature);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (cached.errorMessage) {
+      const error = new Error(cached.errorMessage);
+      error.status = cached.errorStatus;
+      throw error;
+    }
+    return cached.matches;
+  }
+  if (cached) fieldTrackingMatchChunkCache.delete(signature);
+
+  const existingRequest = fieldTrackingMatchChunkInFlight.get(signature);
+  if (existingRequest) return existingRequest;
+
+  const request = requestOsrmMatchedChunk(points)
+    .then((matches) => {
+      cacheOsrmMatchedChunk(signature, {
+        matches,
+        errorMessage: null,
+        errorStatus: null,
+        expiresAt: Date.now() + (
+          matches.length
+            ? FIELD_TRACKING_ROUTE_CACHE_TTL_MS
+            : FIELD_TRACKING_ROUTE_FAILURE_CACHE_TTL_MS
+        ),
+      });
+      return matches;
+    })
+    .catch((error) => {
+      cacheOsrmMatchedChunk(signature, {
+        matches: null,
+        errorMessage: error.message,
+        errorStatus: error.status || null,
+        expiresAt: Date.now() + FIELD_TRACKING_ROUTE_FAILURE_CACHE_TTL_MS,
+      });
+      throw error;
+    })
+    .finally(() => {
+      fieldTrackingMatchChunkInFlight.delete(signature);
+    });
+
+  fieldTrackingMatchChunkInFlight.set(signature, request);
+  return request;
+}
+
+function emptyMatchedRoute(matchStatus, pointCount, confidence = null) {
+  return {
+    match_status: matchStatus,
+    route_geometry: null,
+    match_confidence: confidence,
+    matched_point_count: pointCount,
+  };
+}
+
+async function matchSessionRoadRoute(points) {
+  const sortedPoints = [...points].sort((a, b) =>
+    new Date(a.captured_at).getTime() -
+      new Date(b.captured_at).getTime() ||
+    Number(a.id) - Number(b.id)
+  );
+
+  const { chunks, matchablePointCount } = splitPointsForRoadMatching(sortedPoints);
+
+  if (!chunks.length) {
+    return emptyMatchedRoute("insufficient_points", points.length);
+  }
+
+  const chunkResults = new Array(chunks.length);
+  let nextChunkIndex = 0;
+  let rateLimited = false;
+  const worker = async () => {
+    while (nextChunkIndex < chunks.length && !rateLimited) {
+      const chunkIndex = nextChunkIndex++;
+      try {
+        chunkResults[chunkIndex] = {
+          matches: await getCachedOsrmMatchedChunk(chunks[chunkIndex]),
+        };
+      } catch (error) {
+        chunkResults[chunkIndex] = { error };
+        if (error.status === 429) rateLimited = true;
+        console.warn("OSRM road matching failed for a Field Tracking segment:", error.message);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(FIELD_TRACKING_OSRM_MAX_CONCURRENT, chunks.length) },
+      worker
+    )
+  );
+
+  const matchedSegments = [];
+  let matchedChunkCount = 0;
+  let lowConfidenceCount = 0;
+  let lowestRejectedConfidence = null;
+  for (const chunkResult of chunkResults) {
+    if (!chunkResult) continue;
+    const matches = chunkResult.matches || [];
+    const confidentMatches = matches.filter((segment) =>
+      segment.confidence >= FIELD_TRACKING_MIN_MATCH_CONFIDENCE
+    );
+    if (confidentMatches.length) {
+      matchedChunkCount += 1;
+      matchedSegments.push(...confidentMatches);
+      if (confidentMatches.length < matches.length) {
+        lowConfidenceCount += 1;
+        const rejectedConfidence = Math.min(
+          ...matches
+            .filter((segment) => segment.confidence < FIELD_TRACKING_MIN_MATCH_CONFIDENCE)
+            .map((segment) => segment.confidence)
+        );
+        lowestRejectedConfidence = lowestRejectedConfidence === null
+          ? rejectedConfidence
+          : Math.min(lowestRejectedConfidence, rejectedConfidence);
+      }
+    } else if (matches.length) {
+      lowConfidenceCount += 1;
+      const rejectedConfidence = Math.min(...matches.map((segment) => segment.confidence));
+      lowestRejectedConfidence = lowestRejectedConfidence === null
+        ? rejectedConfidence
+        : Math.min(lowestRejectedConfidence, rejectedConfidence);
+    }
+  }
+
+  if (!matchedSegments.length) {
+    const status = rateLimited
+      ? "rate_limited"
+      : lowConfidenceCount
+        ? "low_confidence"
+        : "matching_failed";
+    return emptyMatchedRoute(status, points.length, lowestRejectedConfidence);
+  }
+
+  const confidence = Math.min(
+    ...matchedSegments.map((segment) => segment.confidence)
+  );
+  return {
+    match_status: matchedChunkCount === chunks.length &&
+      matchablePointCount === points.length &&
+      lowConfidenceCount === 0
+      ? "matched"
+      : "partial_match",
+    route_geometry: {
+      type: "MultiLineString",
+      coordinates: matchedSegments.map((segment) => segment.coordinates),
+    },
+    match_confidence: confidence,
+    matched_point_count: points.length,
+  };
+}
+
+async function getDailyMatchedRoutes(req) {
+  const day = parseUtcDay(req.query.date);
+
+  const values = [day.start, day.end];
+  let employeeFilter = "";
+
+  if (isAdminView(req)) {
+    const rawEmployeeIds = req.query.employee_ids ?? req.query.employee_id;
+
+    if (rawEmployeeIds !== undefined && String(rawEmployeeIds).trim() !== "") {
+      const employeeIds = [...new Set(
+        String(rawEmployeeIds).split(",").map((value) => {
+          const id = Number(value.trim());
+
+          if (!Number.isSafeInteger(id) || id <= 0) {
+            throw new ApiError(400, "Employee filters must contain valid employee IDs.");
+          }
+
+          return id;
+        })
+      )];
+
+      values.push(employeeIds);
+      employeeFilter = `AND s.employee_id = ANY($${values.length}::bigint[])`;
+    }
+  } else {
+    const employee = await resolveEmployeeForUser(req);
+    values.push(employee.id);
+    employeeFilter = `AND s.employee_id = $${values.length}`;
+  }
+
+  const sessionsResult = await pool.query(
+    `SELECT s.id AS session_id,
+            s.employee_id,
+            e.employee_name,
+            e.employee_code
+     FROM public.field_tracking_sessions s
+     JOIN public.employees e ON e.id = s.employee_id
+     WHERE s.started_at < $2::timestamptz
+       AND COALESCE(s.ended_at, s.expires_at) > $1::timestamptz
+       ${employeeFilter}
+     ORDER BY e.employee_name, s.started_at, s.id`,
+    values
+  );
+
+  if (!sessionsResult.rows.length) {
+    return {
+      date: day.date,
+      employees: [],
+    };
+  }
+
+  const sessionIds = sessionsResult.rows.map((row) => row.session_id);
+
+  const pointsResult = await pool.query(
+    `SELECT id, session_id, latitude, longitude,
+            accuracy_meters, captured_at
+     FROM public.field_tracking_points
+     WHERE session_id = ANY($1::bigint[])
+       AND captured_at >= $2::timestamptz
+       AND captured_at < $3::timestamptz
+     ORDER BY session_id, captured_at, id`,
+    [sessionIds, day.start, day.end]
+  );
+
+  const pointsBySession = new Map();
+
+  for (const point of pointsResult.rows) {
+    const key = String(point.session_id);
+
+    if (!pointsBySession.has(key)) {
+      pointsBySession.set(key, []);
+    }
+
+    pointsBySession.get(key).push(point);
+  }
+
+  const employeesById = new Map();
+
+  for (const session of sessionsResult.rows) {
+    const employeeKey = String(session.employee_id);
+    const sessionKey = String(session.session_id);
+
+    if (!employeesById.has(employeeKey)) {
+      employeesById.set(employeeKey, {
+        employee_id: Number(session.employee_id),
+        employee_name: session.employee_name,
+        employee_code: session.employee_code,
+        sessions: [],
+      });
+    }
+
+    const points = pointsBySession.get(sessionKey) || [];
+
+    let matchedRoute;
+
+    try {
+      matchedRoute = await getCachedSessionRoadRoute(
+        `${sessionKey}:${day.date}`,
+        points
+      );
+    } catch (error) {
+      console.error(
+        `Road matching failed for Field Tracking session ${sessionKey}:`,
+        error.message
+      );
+
+      matchedRoute = {
+        match_status: "matching_failed",
+        route_geometry: null,
+        match_confidence: null,
+        matched_point_count: points.length,
+      };
+    }
+
+    employeesById.get(employeeKey).sessions.push({
+      session_id: Number(session.session_id),
+      ...matchedRoute,
+    });
+  }
+
+  return {
+    date: day.date,
+    employees: [...employeesById.values()],
+  };
 }
 
 async function getDailyMapData(req) {
@@ -1800,6 +2450,7 @@ module.exports = {
   getAdminEmployees,
   getAdminHistory,
   getDailyMapData,
+    getDailyMatchedRoutes,
   uploadLeadPhoto,
   discardLeadPhoto,
   createLead,
