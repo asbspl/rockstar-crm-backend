@@ -4,11 +4,12 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { authorizePermission, authorizeAnyPermission } = require("../middlewares/auth.middleware");
-const fieldTracking = require("../services/field-tracking.service");
+const controller = require("../controllers/field-tracking.controller");
 
 const router = express.Router();
 const uploadDir = path.join(process.cwd(), "uploads", "field-tracking-private");
 fs.mkdirSync(uploadDir, { recursive: true });
+
 const imageExtensions = {
   "image/jpeg": ".jpg",
   "image/png": ".png",
@@ -27,7 +28,7 @@ const upload = multer({
       error.statusCode = 415;
       return cb(error);
     }
-    cb(null, true);
+    return cb(null, true);
   },
 });
 
@@ -46,211 +47,135 @@ function handlePhotoUpload(req, res, next) {
   });
 }
 
-function send(res, data, message = "Success") {
-  res.json({ success: true, message, data });
-}
-
-function handleError(res, error) {
-  if (error.statusCode) {
-    return res.status(error.statusCode).json({ success: false, message: error.message });
-  }
-  if (process.env.NODE_ENV === "production") {
-    console.error("Field Tracking API failed", {
-      method: res.req?.method,
-      path: res.req?.originalUrl,
-      code: error.code || "unknown",
-    });
-  } else {
-    console.error("Field Tracking API error:", error.stack || error);
-  }
-  return res.status(500).json({ success: false, message: "An internal server error occurred." });
-}
-
 router.get("/status",
   authorizeAnyPermission(["live_tracking.view", "live_tracking.view_all", "live_tracking.start"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getStatus(req), "Tracking status fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getStatus
+);
 
 router.post("/sessions/start",
   authorizePermission("live_tracking.start"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.startSession(req), "Tracking started."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.startSession
+);
 
 router.post("/sessions/:sessionId/stop",
   authorizePermission("live_tracking.stop"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.stopSession(req, Number(req.params.sessionId)), "Tracking stopped."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.stopSession
+);
 
 router.post("/points",
   authorizePermission("live_tracking.start"),
-  async (req, res) => {
-  try { send(res, await fieldTracking.uploadPoints(req), "GPS points synchronized."); }
-  catch (error) { handleError(res, error); }
-});
+  controller.uploadPoints
+);
+
+router.post("/heartbeat",
+  authorizePermission("live_tracking.start"),
+  controller.uploadHeartbeat
+);
+
+router.post("/events",
+  authorizePermission("live_tracking.start"),
+  controller.uploadTrackingEvents
+);
+
+router.get("/alerts",
+  authorizePermission("live_tracking.view_all"),
+  controller.getTrackingAlerts
+);
 
 router.get("/history",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getHistory(req), "Tracking history fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getHistory
+);
 
 router.get("/daily-map",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getDailyMapData(req), "Daily tracking data fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getDailyMapData
+);
 
-  router.get("/daily-map/matched-routes",
+router.get("/daily-map/matched-routes",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
-  async (req, res) => {
-    try {
-      send(
-        res,
-        await fieldTracking.getDailyMatchedRoutes(req),
-        "Daily road-matched routes fetched."
-      );
-    } catch (error) {
-      handleError(res, error);
-    }
-  });
+  controller.getDailyMatchedRoutes
+);
 
 router.get("/routes/:sessionId",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getRoute(req, Number(req.params.sessionId)), "Route fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getRoute
+);
 
 router.get("/stops",
   authorizeAnyPermission(["live_tracking.history", "live_tracking.view", "live_tracking.view_all"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getStops(req, Number(req.query.session_id)), "Stops fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getStops
+);
 
 router.get("/admin/active-status",
   authorizePermission("live_tracking.view_all"),
-  async (req, res) => {
-    try {
-      send(
-        res,
-        await fieldTracking.getAdminActiveStatus(),
-        "Active tracking status fetched."
-      );
-    } catch (error) {
-      handleError(res, error);
-    }
-  });
+  controller.getAdminActiveStatus
+);
 
 router.get("/admin/employees",
   authorizePermission("live_tracking.view_all"),
-  async (_req, res) => {
-    try { send(res, await fieldTracking.getAdminEmployees(), "Field Tracking employees fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getAdminEmployees
+);
 
 router.get("/admin/live",
   authorizePermission("live_tracking.view_all"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getAdminLive(req), "Live tracking fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getAdminLive
+);
 
 router.get("/admin/live-dashboard",
   authorizePermission("live_tracking.view_all"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getAdminLiveDashboard(req), "Live dashboard fetched."); }
-    catch (error) { handleError(res, error); }
-  });
-
-  
+  controller.getAdminLiveDashboard
+);
 
 router.get("/admin/history",
   authorizePermission("live_tracking.view_all"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getAdminHistory(req), "Tracking history fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getAdminHistory
+);
 
 router.post("/leads/photo",
   authorizeAnyPermission(["live_tracking.leads.view", "live_tracking.start"]),
   handlePhotoUpload,
-  async (req, res) => {
-    try { send(res, await fieldTracking.uploadLeadPhoto(req, req.file), "Shop/site photo uploaded."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.uploadLeadPhoto
+);
 
 router.delete("/leads/photo/:uploadId",
   authorizeAnyPermission(["live_tracking.leads.view", "live_tracking.start"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.discardLeadPhoto(req, req.params.uploadId), "Photo upload discarded."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.discardLeadPhoto
+);
 
 router.post("/leads",
   authorizeAnyPermission(["live_tracking.leads.view", "live_tracking.start"]),
-  async (req, res) => {
-    try { send(res, await fieldTracking.createLead(req), "Lead submitted."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.createLead
+);
 
 router.get("/leads",
   authorizePermission("live_tracking.leads.view"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getLeads(req), "Leads fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getLeads
+);
 
 router.get("/leads/:leadId",
   authorizePermission("live_tracking.leads.view"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.getLead(req, Number(req.params.leadId)), "Lead fetched."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.getLead
+);
 
 router.get("/leads/:leadId/photo",
   authorizeAnyPermission(["live_tracking.leads.view", "live_tracking.start"]),
-  async (req, res) => {
-    try {
-      const photo = await fieldTracking.getLeadPhoto(req, Number(req.params.leadId));
-      res.type(photo.contentType);
-      res.setHeader("Cache-Control", "private, no-store");
-      res.sendFile(photo.filePath, (error) => {
-        if (error && !res.headersSent) handleError(res, error);
-      });
-    } catch (error) { handleError(res, error); }
-  });
+  controller.getLeadPhoto
+);
 
 router.patch("/leads/:leadId/status",
   authorizePermission("live_tracking.leads.view"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.updateLeadStatus(req, Number(req.params.leadId)), "Lead status updated."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.updateLeadStatus
+);
 
 router.patch("/leads/:leadId",
   authorizePermission("live_tracking.leads.view"),
-  async (req, res) => {
-    try { send(res, await fieldTracking.updateLead(req, Number(req.params.leadId)), "Lead updated."); }
-    catch (error) { handleError(res, error); }
-  });
+  controller.updateLead
+);
 
 router.get("/reports/export.csv",
   authorizePermission("live_tracking.reports.export"),
-  async (req, res) => {
-    try {
-      res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader("Content-Disposition", 'attachment; filename="field-tracking-report.csv"');
-      res.send(await fieldTracking.exportReport(req));
-    } catch (error) { handleError(res, error); }
-  });
+  controller.exportReport
+);
 
 module.exports = router;

@@ -83,6 +83,12 @@ const fieldTrackingRetailSubtypesMigrationPath = path.join(
   "0025_field_tracking_retail_subtypes.sql"
 );
 
+const fieldTrackingHealthMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0026_field_tracking_health_interruptions.sql"
+);
+
 const expectedColumns = {
   id: {
     type: "bigint",
@@ -528,6 +534,7 @@ async function runMigration() {
       await client.query(readMigration(fieldTrackingLeadStopMigrationPath));
       await client.query(readMigration(fieldTrackingLeadTypesMigrationPath));
       await client.query(readMigration(fieldTrackingRetailSubtypesMigrationPath));
+      await client.query(readMigration(fieldTrackingHealthMigrationPath));
 
       await client.query("COMMIT");
 
@@ -652,6 +659,7 @@ async function runFieldTrackingMigration() {
     await client.query(readMigration(fieldTrackingLeadStopMigrationPath));
     await client.query(readMigration(fieldTrackingLeadTypesMigrationPath));
     await client.query(readMigration(fieldTrackingRetailSubtypesMigrationPath));
+    await client.query(readMigration(fieldTrackingHealthMigrationPath));
     await client.query("COMMIT");
     console.log("Field tracking migration applied successfully.");
   } catch (error) {

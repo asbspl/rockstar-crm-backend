@@ -125,11 +125,13 @@ app.use(errorMiddleware);
 async function start() {
   await pool.query("SELECT 1");
   const stopExpiryCleanup = await fieldTrackingService.startSessionExpiryJob();
+  const stopHeartbeatMonitor = fieldTrackingService.startTrackingHeartbeatJob();
   const server = app.listen(config.port, () => {
   });
 
   const shutdown = () => {
     stopExpiryCleanup();
+    stopHeartbeatMonitor();
     server.close(async () => {
       await pool.end();
       process.exitCode = 0;

@@ -30,7 +30,9 @@ function createPoint(id, sessionId, second, latitude, longitude, accuracy) {
 
 function mockRouteDependencies(sessions, points, fetchHandler) {
   const originalQuery = pool.query;
+  const originalConnect = pool.connect;
   const originalFetch = global.fetch;
+  const routeRows = new Map();
   pool.query = async (sql, values = []) => {
     if (sql.includes("FROM public.field_tracking_sessions s")) {
       return { rows: sessions };
@@ -42,9 +44,65 @@ function mockRouteDependencies(sessions, points, fetchHandler) {
     }
     throw new Error(`Unexpected Field Tracking query: ${sql}`);
   };
+  pool.connect = async () => ({
+    async query(sql, values = []) {
+      if (sql.includes("INSERT INTO public.field_tracking_matched_routes")) {
+        const key = `${values[0]}:${values[1]}`;
+        if (!routeRows.has(key)) {
+          routeRows.set(key, {
+            route_geometry: null,
+            match_status: "pending",
+            match_confidence: null,
+            matched_point_count: 0,
+            last_point_id: null,
+            last_captured_at: null,
+          });
+        }
+        return { rows: [] };
+      }
+      if (sql.includes("FROM public.field_tracking_matched_routes")) {
+        const key = `${values[0]}:${values[1]}`;
+        return { rows: [{ ...(routeRows.get(key) || {
+          route_geometry: null,
+          match_status: "pending",
+          match_confidence: null,
+          matched_point_count: 0,
+          last_point_id: null,
+          last_captured_at: null,
+        }) }] };
+      }
+      if (sql.includes("UPDATE public.field_tracking_matched_routes")) {
+        const key = `${values[0]}:${values[1]}`;
+        const row = routeRows.get(key) || {
+          route_geometry: null,
+          match_status: "pending",
+          match_confidence: null,
+          matched_point_count: 0,
+          last_point_id: null,
+          last_captured_at: null,
+        };
+        if (sql.includes("match_status = $3")) {
+          row.match_status = values[2];
+        } else {
+          row.route_geometry = JSON.parse(values[2]);
+          row.match_status = values[3];
+          row.match_confidence = values[4];
+          row.matched_point_count = Number(values[5]);
+          row.last_point_id = values[6];
+          row.last_captured_at = values[7];
+        }
+        routeRows.set(key, row);
+        return { rows: [] };
+      }
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] };
+      throw new Error(`Unexpected route transaction query: ${sql}`);
+    },
+    release() {},
+  });
   global.fetch = fetchHandler;
   return () => {
     pool.query = originalQuery;
+    pool.connect = originalConnect;
     global.fetch = originalFetch;
   };
 }

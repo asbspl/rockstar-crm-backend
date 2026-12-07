@@ -104,6 +104,9 @@ function installGpsUploadMock() {
           openStop = null;
         }
       }
+      if (sql.includes("DELETE FROM public.field_tracking_stops")) {
+        openStop = null;
+      }
       return { rows: [] };
     },
     release() {},
@@ -211,6 +214,90 @@ test("GPS upload keeps valid coordinates with poor accuracy for raw verification
     assert.equal(mock.calls.some(({ sql }) =>
       sql.includes("INSERT INTO public.field_tracking_stops")
     ), false);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("200-meter stop timer resets when valid movement exceeds the radius", async () => {
+  const mock = installGpsUploadMock();
+  const firstAt = Date.now() - 20 * 60 * 1000;
+  try {
+    await uploadPoints({
+      auth: { userId: 12 },
+      body: {
+        points: [
+          {
+            session_id: 22,
+            latitude: 18.5,
+            longitude: 73.8,
+            accuracy_meters: 10,
+            captured_at: new Date(firstAt).toISOString(),
+            device_point_id: "stop-reset-a",
+          },
+          {
+            session_id: 22,
+            latitude: 18.504,
+            longitude: 73.8,
+            accuracy_meters: 10,
+            captured_at: new Date(firstAt + 5 * 60 * 1000).toISOString(),
+            device_point_id: "stop-reset-b",
+          },
+        ],
+      },
+    });
+    assert.equal(
+      mock.calls.some(({ sql }) =>
+        sql.includes("DELETE FROM public.field_tracking_stops")
+      ),
+      true
+    );
+  } finally {
+    mock.restore();
+  }
+});
+
+test("valid points inside 200 meters confirm a stop after 10 minutes", async () => {
+  const mock = installGpsUploadMock();
+  const firstAt = Date.now() - 20 * 60 * 1000;
+  try {
+    await uploadPoints({
+      auth: { userId: 12 },
+      body: {
+        points: [
+          {
+            session_id: 22,
+            latitude: 18.5,
+            longitude: 73.8,
+            accuracy_meters: 10,
+            captured_at: new Date(firstAt).toISOString(),
+            device_point_id: "stop-confirm-a",
+          },
+          {
+            session_id: 22,
+            latitude: 18.501,
+            longitude: 73.8,
+            accuracy_meters: 10,
+            captured_at: new Date(firstAt + 10 * 60 * 1000).toISOString(),
+            device_point_id: "stop-confirm-b",
+          },
+        ],
+      },
+    });
+    assert.equal(
+      mock.calls.some(({ sql }) =>
+        sql.includes("stop_status = CASE") &&
+        sql.includes("STOP_MINIMUM_SECONDS")
+      ),
+      false
+    );
+    assert.equal(
+      mock.calls.some(({ sql }) =>
+        sql.includes("UPDATE public.field_tracking_stops") &&
+        sql.includes("ended_at = NULL")
+      ),
+      true
+    );
   } finally {
     mock.restore();
   }

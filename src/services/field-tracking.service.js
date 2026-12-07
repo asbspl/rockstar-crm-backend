@@ -1,4 +1,4 @@
-const pool = require("../config/db");
+const pool = require("../models/field-tracking.model");
 const ApiError = require("../utils/ApiError");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -9,19 +9,13 @@ const LEGACY_PHOTO_DIRECTORY = path.join(process.cwd(), "uploads", "field-tracki
 
 const SESSION_LIMIT_MS = 10 * 60 * 60 * 1000;
 const SESSION_START_TIMESTAMP_TOLERANCE_MS = 5000;
-const configuredStopRadius = Number(process.env.FIELD_TRACKING_STOP_RADIUS_METERS || 75);
-const STOP_RADIUS_METERS = Number.isFinite(configuredStopRadius)
-  ? Math.min(250, Math.max(10, configuredStopRadius))
-  : 75;
+const STOP_RADIUS_METERS = 200;
 const GPS_POINT_WRITE_LOCK = 741923;
 const SESSION_CLEANUP_LOCK = 741924;
 const STOP_AREA_CACHE_MAX_SIZE = 2000;
 const STOP_AREA_CACHE_SUCCESS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STOP_AREA_CACHE_FAILURE_TTL_MS = 5 * 60 * 1000;
-const configuredStopMinutes = Number(process.env.FIELD_TRACKING_STOP_MINUTES || 10);
-const STOP_MINIMUM_SECONDS = (Number.isFinite(configuredStopMinutes)
-  ? Math.min(240, Math.max(1, configuredStopMinutes))
-  : 10) * 60;
+const STOP_MINIMUM_SECONDS = 10 * 60;
 const stopAreaCache = new Map();
 const stopAreaLookups = new Map();
 let nextStopAreaLookupAt = 0;
@@ -168,7 +162,7 @@ async function expireSessions() {
        SET ended_at = COALESCE(s.ended_at, p.captured_at),
            duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (p.captured_at - s.started_at))::int),
            stop_status = CASE WHEN EXTRACT(EPOCH FROM (p.captured_at - s.started_at)) >= $1 THEN 'confirmed' ELSE 'candidate' END,
-           stop_date = COALESCE(s.stop_date, (s.started_at AT TIME ZONE 'UTC')::date),
+           stop_date = COALESCE(s.stop_date, (s.started_at AT TIME ZONE 'Asia/Kolkata')::date),
            updated_at = NOW()
        FROM public.field_tracking_sessions t
        LEFT JOIN LATERAL (
@@ -220,6 +214,128 @@ async function startSessionExpiryJob() {
   timer.unref();
   return () => clearInterval(timer);
 }
+
+async function monitorTrackingInterruptions() {
+  const suspectMs = Number(process.env.FIELD_TRACKING_HEARTBEAT_SUSPECT_MS || 90000);
+  const unreachableMs = Number(process.env.FIELD_TRACKING_HEARTBEAT_UNREACHABLE_MS || 300000);
+  const suspectAt = new Date(Date.now() - Math.max(30000, suspectMs)).toISOString();
+  const unreachableAt = new Date(Date.now() - Math.max(60000, unreachableMs)).toISOString();
+
+  try {
+    await expireSessions();
+    const result = await pool.query(
+      `SELECT s.id AS session_id, s.employee_id,
+              h.last_heartbeat_at, h.last_known_latitude, h.last_known_longitude,
+              h.status
+       FROM public.field_tracking_sessions s
+       LEFT JOIN public.field_tracking_health h ON h.employee_id = s.employee_id
+       WHERE s.status = 'active'
+       ORDER BY s.started_at DESC`
+    );
+
+    for (const row of result.rows) {
+      if (row.status === "MANUALLY_STOPPED" || row.status === "SESSION_EXPIRED") continue;
+      const lastHeartbeat = row.last_heartbeat_at ? new Date(row.last_heartbeat_at).getTime() : null;
+      const status = lastHeartbeat && lastHeartbeat <= Date.parse(unreachableAt)
+        ? "DEVICE_UNREACHABLE"
+        : lastHeartbeat && lastHeartbeat <= Date.parse(suspectAt)
+          ? "SUSPECTED_INTERRUPTION"
+          : null;
+      if (!status) continue;
+
+      await pool.query(
+        `INSERT INTO public.field_tracking_health
+         (employee_id, session_id, status, last_heartbeat_at,
+          last_known_latitude, last_known_longitude,
+          interruption_started_at, interruption_detected_at, interruption_reason, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8,NOW())
+         ON CONFLICT (employee_id) DO UPDATE SET
+           session_id = EXCLUDED.session_id,
+           status = CASE
+             WHEN public.field_tracking_health.status = 'DEVICE_UNREACHABLE'
+               THEN 'DEVICE_UNREACHABLE'
+             ELSE EXCLUDED.status
+           END,
+           interruption_started_at = COALESCE(public.field_tracking_health.interruption_started_at, EXCLUDED.last_heartbeat_at),
+           interruption_detected_at = COALESCE(public.field_tracking_health.interruption_detected_at, NOW()),
+           interruption_reason = EXCLUDED.interruption_reason,
+           updated_at = NOW()`,
+        [
+          row.employee_id, row.session_id, status,
+          row.last_heartbeat_at,
+          row.last_known_latitude, row.last_known_longitude,
+          row.last_heartbeat_at, status,
+        ]
+      );
+
+      const open = await pool.query(
+        `SELECT id FROM public.field_tracking_interruptions
+         WHERE employee_id = $1 AND resumed_at IS NULL
+         ORDER BY started_at DESC LIMIT 1`,
+        [row.employee_id]
+      );
+      if (!open.rows[0]) {
+        const event = await pool.query(
+          `INSERT INTO public.field_tracking_events
+           (employee_id, session_id, event_type, classification, reason, source,
+            server_detected_at, last_known_latitude, last_known_longitude,
+            last_heartbeat_at)
+           VALUES ($1,$2,$3,'inferred',$4,'server',NOW(),$5,$6,$7)
+           RETURNING id`,
+          [
+            row.employee_id, row.session_id, status,
+            "Heartbeat timeout detected by the server",
+            row.last_known_latitude, row.last_known_longitude, row.last_heartbeat_at,
+          ]
+        );
+        const interruption = await pool.query(
+          `INSERT INTO public.field_tracking_interruptions
+           (employee_id, session_id, event_id, status, reason, classification,
+            started_at, detected_at, last_known_latitude, last_known_longitude)
+           VALUES ($1,$2,$3,$4,'Heartbeat timeout detected by the server','inferred',
+                   COALESCE($5::timestamptz,NOW()),NOW(),$6,$7)
+           RETURNING id`,
+          [
+            row.employee_id, row.session_id, event.rows[0].id, status,
+            row.last_heartbeat_at, row.last_known_latitude, row.last_known_longitude,
+          ]
+        );
+        await pool.query(
+          `INSERT INTO public.field_tracking_alerts
+           (employee_id, session_id, event_id, interruption_id, event_type,
+            status, title, classification)
+           VALUES ($1,$2,$3,$4,$5,'open',$6,'inferred')`,
+          [
+            row.employee_id, row.session_id, event.rows[0].id,
+            interruption.rows[0].id, status,
+            `Employee tracking interrupted: ${status}`,
+          ]
+        );
+      }
+    }
+  } catch (error) {
+    if (error.code !== "42P01") {
+      console.error("Field Tracking heartbeat monitor failed:", error.message);
+    }
+  }
+}
+
+function startTrackingHeartbeatJob() {
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await monitorTrackingInterruptions();
+    } finally {
+      running = false;
+    }
+  };
+  run();
+  const timer = setInterval(run, 30000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
 function validateCoordinates(latitude, longitude) {
   const lat = Number(latitude);
   const lng = Number(longitude);
@@ -248,7 +364,7 @@ function calculateRouteStatistics(points) {
   let previous = null;
   for (const point of points) {
     const accuracy = point.accuracy_meters == null ? 100 : Number(point.accuracy_meters);
-    if (accuracy > 100) continue;
+    if (accuracy > 200) continue;
     if (previous) {
       const segment = haversineMeters(
         Number(previous.latitude), Number(previous.longitude),
@@ -315,7 +431,10 @@ async function hydrateDailyStatistics(rows) {
 }
 
 async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude, capturedAt, accuracy, pointId) {
-  if (accuracy !== null && accuracy > 100) return;
+if (accuracy !== null &&
+    (!Number.isFinite(Number(accuracy)) || Number(accuracy) > 200)) {
+  return;
+}
   const open = await db.query(
     `SELECT * FROM public.field_tracking_stops
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL
@@ -324,12 +443,10 @@ async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude,
   );
 
   if (!open.rows[0]) {
-    // A point starts a stop candidate, but it becomes a real stop only after
-    // the configured dwell duration is reached.
     await db.query(
       `INSERT INTO public.field_tracking_stops
        (employee_id, session_id, latitude, longitude, accuracy_meters, started_at, stop_date, stop_status)
-       VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'UTC')::date, 'candidate')`,
+       VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'Asia/Kolkata')::date, 'candidate')`,
       [employeeId, sessionId, latitude, longitude, accuracy, capturedAt]
     );
     return;
@@ -339,97 +456,49 @@ async function closeOrUpdateStop(db, sessionId, employeeId, latitude, longitude,
   const distance = haversineMeters(
     Number(stop.latitude), Number(stop.longitude), latitude, longitude
   );
+
   if (distance <= STOP_RADIUS_METERS) {
     const elapsedSeconds = Math.max(
       0,
       Math.floor((new Date(capturedAt).getTime() - new Date(stop.started_at).getTime()) / 1000)
     );
-    if (elapsedSeconds >= STOP_MINIMUM_SECONDS) {
-      await db.query(
-        `UPDATE public.field_tracking_stops
-         SET duration_seconds = $2,
-             stop_status = 'confirmed',
-             stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
-             updated_at = NOW()
-         WHERE id = $1`,
-        [stop.id, elapsedSeconds]
-      );
-    }
     await db.query(
       `UPDATE public.field_tracking_stops
        SET ended_at = NULL,
            duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
-           updated_at = NOW()
-       WHERE id = $1`,
-      [stop.id, capturedAt]
-    );
-  } else {
-    const previousPoint = await db.query(
-      `SELECT latitude, longitude, captured_at, accuracy_meters
-       FROM public.field_tracking_points
-      WHERE session_id = $1
-        AND (
-          captured_at < $2::timestamptz
-          OR (captured_at = $2::timestamptz AND id < $3)
-        )
-       ORDER BY captured_at DESC, id DESC
-       LIMIT 1`,
-      [sessionId, capturedAt, pointId]
-    );
-    const previous = previousPoint.rows[0];
-    const previousAccuracy = previous?.accuracy_meters == null
-      ? 25
-      : Number(previous.accuracy_meters);
-    const previousOutsideRadius = previous
-      ? haversineMeters(
-        Number(stop.latitude),
-        Number(stop.longitude),
-        Number(previous.latitude),
-        Number(previous.longitude)
-      ) > STOP_RADIUS_METERS + Math.min(50, Math.max(0, previousAccuracy))
-      : false;
-    const timeOutsideSeconds = previous
-      ? (new Date(capturedAt).getTime() -
-         new Date(previous.captured_at).getTime()) / 1000
-      : 0;
-    if (
-      !previous ||
-      (previous.accuracy_meters !== null &&
-        Number(previous.accuracy_meters) > 100) ||
-      new Date(previous.captured_at).getTime() <= new Date(stop.started_at).getTime() ||
-      !previousOutsideRadius ||
-      timeOutsideSeconds < 30
-    ) {
-      return;
-    }
-
-    const endedAt = new Date(previous.captured_at).toISOString();
-    await db.query(
-      `UPDATE public.field_tracking_stops
-       SET ended_at = $2,
-           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
            stop_status = CASE
              WHEN EXTRACT(EPOCH FROM ($2::timestamptz - started_at)) >= $3
              THEN 'confirmed' ELSE 'candidate' END,
-           stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
+           stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'Asia/Kolkata')::date),
            updated_at = NOW()
        WHERE id = $1`,
-      [stop.id, endedAt, STOP_MINIMUM_SECONDS]
+      [stop.id, capturedAt, STOP_MINIMUM_SECONDS]
     );
-    await db.query(
-      `INSERT INTO public.field_tracking_stops
-       (employee_id, session_id, latitude, longitude, accuracy_meters, started_at, stop_date, stop_status)
-       VALUES ($1, $2, $3, $4, $5, $6, ($6::timestamptz AT TIME ZONE 'UTC')::date, 'candidate')`,
-      [
-        employeeId,
-        sessionId,
-        Number(previous.latitude),
-        Number(previous.longitude),
-        previous.accuracy_meters == null ? null : Number(previous.accuracy_meters),
-        endedAt,
-      ]
-    );
+    return;
   }
+
+  const elapsedSeconds = Math.max(
+    0,
+    Math.floor((new Date(capturedAt).getTime() - new Date(stop.started_at).getTime()) / 1000)
+  );
+  if (elapsedSeconds < STOP_MINIMUM_SECONDS) {
+    await db.query(
+      `DELETE FROM public.field_tracking_stops WHERE id = $1`,
+      [stop.id]
+    );
+    return;
+  }
+
+  await db.query(
+    `UPDATE public.field_tracking_stops
+     SET ended_at = $2::timestamptz,
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2::timestamptz - started_at))::int),
+         stop_status = 'confirmed',
+         stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'Asia/Kolkata')::date),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [stop.id, capturedAt]
+  );
 }
 
 async function getStatus(req) {
@@ -519,7 +588,7 @@ async function stopSession(req, sessionId) {
              $3::timestamptz
            ) - started_at
          )) >= $4 THEN 'confirmed' ELSE 'candidate' END,
-         stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'UTC')::date),
+         stop_date = COALESCE(stop_date, (started_at AT TIME ZONE 'Asia/Kolkata')::date),
          updated_at = NOW()
      WHERE session_id = $1 AND employee_id = $2 AND ended_at IS NULL`,
     [sessionId, employee.id, new Date().toISOString(), STOP_MINIMUM_SECONDS]
@@ -563,15 +632,6 @@ async function uploadPoints(req) {
           [sessionId, employee.id]
         );
         if (!session.rows[0]) throw new ApiError(403, "Tracking session not found.");
-        console.log("FIELD TRACKING SESSION DEBUG:", {
-  requestedSessionId: sessionId,
-  authenticatedEmployeeId: employee.id,
-  databaseSession: session.rows[0],
-  nodeCurrentTime: new Date().toISOString(),
-  nodeCurrentTimeMs: Date.now(),
-  expiryTime: new Date(session.rows[0].expires_at).toISOString(),
-  isExpired: new Date(session.rows[0].expires_at).getTime() <= Date.now(),
-});
         if (session.rows[0].status !== "active" ||
             new Date(session.rows[0].expires_at).getTime() <= Date.now()) {
           throw new ApiError(409, "This tracking session is stopped or expired.");
@@ -695,6 +755,218 @@ if (capturedAtMs < sessionStartedAtMs) {
   } finally {
     client.release();
   }
+}
+
+async function uploadHeartbeat(req) {
+  const employee = await resolveEmployeeForUser(req);
+  const body = req.body || {};
+  const sessionId = body.session_id == null ? null : Number(body.session_id);
+  if (sessionId !== null && (!Number.isSafeInteger(sessionId) || sessionId <= 0)) {
+    throw new ApiError(400, "A valid tracking session ID is required.");
+  }
+  if (sessionId) {
+    const owned = await pool.query(
+      `SELECT id FROM public.field_tracking_sessions WHERE id = $1 AND employee_id = $2`,
+      [sessionId, employee.id]
+    );
+    if (!owned.rows[0]) throw new ApiError(403, "Tracking session not found.");
+  }
+  const status = String(body.status || "ACTIVE").toUpperCase();
+  const allowed = new Set([
+    "ACTIVE","GPS_DISABLED","LOCATION_PERMISSION_REVOKED","BACKGROUND_PERMISSION_RESTRICTED",
+    "NETWORK_OFFLINE","AIRPLANE_MODE","SERVICE_STOPPED","DEVICE_UNREACHABLE",
+    "SUSPECTED_INTERRUPTION","DEVICE_RESTARTED","BATTERY_CRITICAL","MANUALLY_STOPPED",
+    "SESSION_EXPIRED","RESUMED"
+  ]);
+  if (!allowed.has(status)) throw new ApiError(400, "Invalid tracking status.");
+  const timestamp = (value) => {
+    if (!value) return null;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  };
+  const heartbeatAt = timestamp(body.last_heartbeat_at) || new Date().toISOString();
+  const lat = body.last_known_latitude == null ? null : Number(body.last_known_latitude);
+  const lng = body.last_known_longitude == null ? null : Number(body.last_known_longitude);
+  if ((lat !== null && (!Number.isFinite(lat) || lat < -90 || lat > 90)) ||
+      (lng !== null && (!Number.isFinite(lng) || lng < -180 || lng > 180))) {
+    throw new ApiError(400, "Last known GPS coordinates are invalid.");
+  }
+  const result = await pool.query(
+    `INSERT INTO public.field_tracking_health
+     (employee_id, session_id, status, last_heartbeat_at, last_gps_point_at,
+      last_successful_sync_at, last_known_latitude, last_known_longitude,
+      gps_status, network_status, location_permission_status, battery_level,
+      interruption_started_at, interruption_detected_at, interruption_reason,
+      tracking_resumed_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
+             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE $4 END,
+             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE NOW() END,
+             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE $13 END,
+             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN $4 ELSE NULL END,NOW())
+     ON CONFLICT (employee_id) DO UPDATE SET
+       session_id = EXCLUDED.session_id,
+       status = EXCLUDED.status,
+       last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+       last_gps_point_at = COALESCE(EXCLUDED.last_gps_point_at, public.field_tracking_health.last_gps_point_at),
+       last_successful_sync_at = COALESCE(EXCLUDED.last_successful_sync_at, public.field_tracking_health.last_successful_sync_at),
+       last_known_latitude = COALESCE(EXCLUDED.last_known_latitude, public.field_tracking_health.last_known_latitude),
+       last_known_longitude = COALESCE(EXCLUDED.last_known_longitude, public.field_tracking_health.last_known_longitude),
+       gps_status = EXCLUDED.gps_status,
+       network_status = EXCLUDED.network_status,
+       location_permission_status = EXCLUDED.location_permission_status,
+       battery_level = EXCLUDED.battery_level,
+       interruption_started_at = EXCLUDED.interruption_started_at,
+       interruption_detected_at = EXCLUDED.interruption_detected_at,
+       interruption_reason = EXCLUDED.interruption_reason,
+       tracking_resumed_at = EXCLUDED.tracking_resumed_at,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      employee.id, sessionId, status, heartbeatAt,
+      timestamp(body.last_gps_point_at), timestamp(body.last_successful_sync_at),
+      lat, lng, body.gps_status || null, body.network_status || null,
+      body.location_permission_status || null,
+      body.battery_level == null ? null : Math.max(0, Math.min(100, Number(body.battery_level))),
+      String(body.reason || status),
+    ]
+  );
+  if (status !== "ACTIVE" && status !== "RESUMED") {
+    const open = await pool.query(
+      `SELECT id FROM public.field_tracking_interruptions
+       WHERE employee_id = $1 AND resumed_at IS NULL LIMIT 1`,
+      [employee.id]
+    );
+    if (!open.rows[0]) {
+      await pool.query(
+        `INSERT INTO public.field_tracking_interruptions
+         (employee_id, session_id, status, reason, classification, started_at, detected_at,
+          last_known_latitude, last_known_longitude)
+         VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7,$8)`,
+        [employee.id, sessionId, status, String(body.reason || status),
+         body.classification === "inferred" ? "inferred" : "confirmed",
+         heartbeatAt, lat, lng]
+      );
+    }
+  } else {
+    await pool.query(
+      `UPDATE public.field_tracking_interruptions
+       SET resumed_at = COALESCE(resumed_at,$2),
+           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM ($2 - started_at))::int),
+           updated_at = NOW()
+       WHERE employee_id=$1 AND resumed_at IS NULL`,
+      [employee.id, heartbeatAt]
+    );
+  }
+  return result.rows[0];
+}
+
+async function uploadTrackingEvents(req) {
+  const employee = await resolveEmployeeForUser(req);
+  const events = Array.isArray(req.body?.events) ? req.body.events : [req.body];
+  if (!events.length) throw new ApiError(400, "At least one tracking event is required.");
+  if (events.length > 100) throw new ApiError(400, "A maximum of 100 events is allowed.");
+  let accepted = 0;
+  for (const raw of events) {
+    if (!raw || typeof raw !== "object") throw new ApiError(400, "Every tracking event must be an object.");
+    const eventType = String(raw.event_type || raw.status || "").toUpperCase();
+    if (!eventType) throw new ApiError(400, "Tracking event type is required.");
+    const sessionId = raw.session_id == null ? null : Number(raw.session_id);
+    if (sessionId !== null) {
+      const owned = await pool.query(
+        `SELECT id FROM public.field_tracking_sessions WHERE id=$1 AND employee_id=$2`,
+        [sessionId, employee.id]
+      );
+      if (!owned.rows[0]) throw new ApiError(403, "Tracking session not found.");
+    }
+    const parseTimestamp = (value) => {
+      if (!value) return null;
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    };
+    const lat = raw.last_known_latitude == null ? null : Number(raw.last_known_latitude);
+    const lng = raw.last_known_longitude == null ? null : Number(raw.last_known_longitude);
+    const result = await pool.query(
+      `INSERT INTO public.field_tracking_events
+       (employee_id, session_id, device_event_id, event_type, classification, reason, source,
+        device_timestamp, server_detected_at, last_known_latitude, last_known_longitude,
+        last_gps_point_at, last_heartbeat_at, metadata)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12,$13::jsonb)
+       ON CONFLICT DO NOTHING
+       RETURNING *`,
+      [
+        employee.id, sessionId,
+        raw.device_event_id ? String(raw.device_event_id).slice(0, 128) : null,
+        eventType, raw.classification === "inferred" ? "inferred" : "confirmed",
+        raw.reason || null, String(raw.source || "android").slice(0, 32),
+        parseTimestamp(raw.device_timestamp), lat, lng,
+        parseTimestamp(raw.last_gps_point_at), parseTimestamp(raw.last_heartbeat_at),
+        JSON.stringify(raw.metadata && typeof raw.metadata === "object" ? raw.metadata : {}),
+      ]
+    );
+    if (!result.rows[0]) continue;
+    accepted += 1;
+    if (eventType === "RESUMED" || eventType === "ACTIVE") {
+      await pool.query(
+        `UPDATE public.field_tracking_interruptions
+         SET resumed_at=COALESCE(resumed_at,NOW()),
+             duration_seconds=GREATEST(0,EXTRACT(EPOCH FROM (NOW()-started_at))::int),
+             updated_at=NOW()
+         WHERE employee_id=$1 AND resumed_at IS NULL`,
+        [employee.id]
+      );
+      continue;
+    }
+    const open = await pool.query(
+      `SELECT id FROM public.field_tracking_interruptions
+       WHERE employee_id=$1 AND resumed_at IS NULL LIMIT 1`,
+      [employee.id]
+    );
+    if (open.rows[0]) continue;
+    const interruption = await pool.query(
+      `INSERT INTO public.field_tracking_interruptions
+       (employee_id, session_id, event_id, status, reason, classification,
+        started_at, detected_at, last_known_latitude, last_known_longitude)
+       VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7::timestamptz,NOW()),NOW(),$8,$9)
+       RETURNING id`,
+      [
+        employee.id, sessionId, result.rows[0].id, eventType,
+        raw.reason || eventType,
+        raw.classification === "inferred" ? "inferred" : "confirmed",
+        parseTimestamp(raw.device_timestamp), lat, lng,
+      ]
+    );
+    await pool.query(
+      `INSERT INTO public.field_tracking_alerts
+       (employee_id,session_id,event_id,interruption_id,event_type,status,title,classification)
+       VALUES ($1,$2,$3,$4,$5,'open',$6,$7)`,
+      [
+        employee.id, sessionId, result.rows[0].id, interruption.rows[0].id,
+        eventType, `Employee tracking interrupted: ${eventType}`,
+        raw.classification === "inferred" ? "inferred" : "confirmed",
+      ]
+    );
+  }
+  return { accepted };
+}
+
+async function getTrackingAlerts(req) {
+  const result = await pool.query(
+    `SELECT a.*, e.employee_name, e.employee_code
+     FROM public.field_tracking_alerts a
+     JOIN public.employees e ON e.id=a.employee_id
+     WHERE ($1::varchar IS NULL OR a.status=$1)
+       AND ($2::varchar IS NULL OR a.event_type=$2)
+       AND ($3::bigint IS NULL OR a.employee_id=$3)
+       AND ($4::date IS NULL OR a.server_detected_at::date=$4)
+     ORDER BY a.server_detected_at DESC LIMIT 500`,
+    [
+      req.query.status || null,
+      req.query.event_type || null,
+      req.query.employee_id ? Number(req.query.employee_id) : null,
+      req.query.date || null,
+    ]
+  );
+  return result.rows;
 }
 
 async function getHistory(req) {
@@ -886,7 +1158,7 @@ async function getAdminLive(req) {
   const result = await pool.query(
     `SELECT s.id AS session_id, s.started_at, s.expires_at, s.status,
             e.id AS employee_id, e.employee_name, e.employee_code,
-            p.latitude, p.longitude, p.accuracy_meters, p.captured_at,
+            p.latitude, p.longitude, p.accuracy_meters, p.heading_degrees, p.speed_mps, p.captured_at,
             (
               SELECT COALESCE(
                 json_agg(json_build_object(
@@ -905,7 +1177,8 @@ async function getAdminLive(req) {
      FROM public.field_tracking_sessions s
      JOIN public.employees e ON e.id = s.employee_id
      LEFT JOIN LATERAL (
-       SELECT * FROM public.field_tracking_points
+       SELECT latitude, longitude, accuracy_meters, heading_degrees, speed_mps, captured_at
+       FROM public.field_tracking_points
        WHERE session_id = s.id
        ORDER BY captured_at DESC LIMIT 1
      ) p ON TRUE
@@ -929,7 +1202,7 @@ async function getAdminLiveDashboard(req) {
   const result = await pool.query(
     `SELECT s.id AS session_id, s.started_at, s.expires_at, s.status,
             e.id AS employee_id, e.employee_name, e.employee_code,
-            p.latitude, p.longitude, p.accuracy_meters, p.captured_at,
+            p.latitude, p.longitude, p.accuracy_meters, p.heading_degrees, p.speed_mps, p.captured_at,
             (
               SELECT COALESCE(
                 json_agg(json_build_object(
@@ -948,7 +1221,7 @@ async function getAdminLiveDashboard(req) {
      FROM public.field_tracking_sessions s
      JOIN public.employees e ON e.id = s.employee_id
      LEFT JOIN LATERAL (
-       SELECT latitude, longitude, accuracy_meters, captured_at
+       SELECT latitude, longitude, accuracy_meters, heading_degrees, speed_mps, captured_at
        FROM public.field_tracking_points
        WHERE session_id = s.id
        ORDER BY captured_at DESC, id DESC
@@ -1001,10 +1274,9 @@ async function getAdminHistory(req) {
 
 function parseUtcDay(dateValue) {
   const date = String(dateValue || "");
-  const start = new Date(`${date}T00:00:00.000Z`);
+  const start = new Date(`${date}T00:00:00.000+05:30`);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-      Number.isNaN(start.getTime()) ||
-      start.toISOString().slice(0, 10) !== date) {
+      Number.isNaN(start.getTime())) {
     throw new ApiError(400, "A valid tracking date is required.");
   }
   const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
@@ -1017,10 +1289,10 @@ const FIELD_TRACKING_OSRM_URL =
   "https://router.project-osrm.org";
 
 const FIELD_TRACKING_MATCH_TIMEOUT_MS = 15000;
-const FIELD_TRACKING_MATCH_MAX_POINTS = 100;
+const FIELD_TRACKING_MATCH_MAX_POINTS = 10;
 const FIELD_TRACKING_MATCH_MAX_GAP_SECONDS = 120;
 const FIELD_TRACKING_MATCH_MAX_SPEED_MPS = 55;
-const FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS = 50;
+const FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS = 200;
 const FIELD_TRACKING_MIN_MATCH_CONFIDENCE = Number(
   process.env.FIELD_TRACKING_MIN_MATCH_CONFIDENCE || 0.5
 );
@@ -1082,9 +1354,108 @@ function getRoutePointsSignature(points) {
     .digest("hex");
 }
 
-async function getCachedSessionRoadRoute(sessionId, points) {
-  const cacheKey = String(sessionId);
-  const signature = getRoutePointsSignature(points);
+
+function normalizeMatchedRouteGeometry(geometry) {
+  if (!geometry || !Array.isArray(geometry.coordinates)) {
+    return [];
+  }
+
+  if (geometry.type === "LineString") {
+    return geometry.coordinates.length >= 2
+      ? [geometry.coordinates]
+      : [];
+  }
+
+  if (geometry.type === "MultiLineString") {
+    return geometry.coordinates.filter(
+      (line) => Array.isArray(line) && line.length >= 2
+    );
+  }
+
+  return [];
+}
+
+function appendMatchedRouteGeometry(existingGeometry, incomingGeometry) {
+  const existingLines = normalizeMatchedRouteGeometry(existingGeometry)
+    .map((line) => line.map((coordinate) => [...coordinate]));
+
+  const incomingLines = normalizeMatchedRouteGeometry(incomingGeometry);
+
+  if (!existingLines.length) {
+    return incomingLines.length
+      ? { type: "MultiLineString", coordinates: incomingLines }
+      : null;
+  }
+
+  for (const incomingLine of incomingLines) {
+    if (!existingLines.length) {
+      existingLines.push(incomingLine.map((coordinate) => [...coordinate]));
+      continue;
+    }
+
+    const lastExistingLine = existingLines[existingLines.length - 1];
+    const lastCoordinate = lastExistingLine[lastExistingLine.length - 1];
+
+    let nearestIndex = -1;
+    let nearestDistance = Infinity;
+
+    for (let i = 0; i < incomingLine.length; i++) {
+      const coordinate = incomingLine[i];
+
+      const distance = haversineMeters(
+        Number(lastCoordinate[1]),
+        Number(lastCoordinate[0]),
+        Number(coordinate[1]),
+        Number(coordinate[0])
+      );
+
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestIndex = i;
+      }
+    }
+
+    // Overlap point existing route la close asel tar duplicate overlap skip kara.
+    if (nearestIndex >= 0 && nearestDistance <= 30) {
+      const remainingCoordinates = incomingLine
+        .slice(nearestIndex + 1)
+        .map((coordinate) => [...coordinate]);
+
+      lastExistingLine.push(...remainingCoordinates);
+    } else {
+      // Actual road connection confirm nasel tar separate segment theva.
+      // Straight line create karu naka.
+      existingLines.push(
+        incomingLine.map((coordinate) => [...coordinate])
+      );
+    }
+  }
+
+  return existingLines.length
+    ? {
+        type: "MultiLineString",
+        coordinates: existingLines,
+      }
+    : null;
+}
+
+
+
+async function getCachedSessionRoadRoute(sessionId, routeDate, points) {
+  const numericSessionId = Number(sessionId);
+
+  if (!Number.isSafeInteger(numericSessionId) || numericSessionId <= 0) {
+    throw new Error("Invalid Field Tracking session ID.");
+  }
+
+  const cacheKey = `${numericSessionId}:${routeDate}`;
+  const sortedPoints = [...points].sort((a, b) =>
+    new Date(a.captured_at).getTime() -
+      new Date(b.captured_at).getTime() ||
+    Number(a.id) - Number(b.id)
+  );
+
+  const signature = getRoutePointsSignature(sortedPoints);
   const cached = fieldTrackingRouteCache.get(cacheKey);
 
   if (
@@ -1102,7 +1473,250 @@ async function getCachedSessionRoadRoute(sessionId, points) {
     return existingRequest;
   }
 
-  const request = matchSessionRoadRoute(points)
+  const request = (async () => {
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      // First request asel tar row create kara.
+      // ON CONFLICT mule simultaneous first requests safe rahtil.
+      await client.query(
+        `INSERT INTO public.field_tracking_matched_routes
+          (session_id, route_date, match_status)
+         VALUES ($1, $2::date, 'pending')
+         ON CONFLICT (session_id, route_date) DO NOTHING`,
+        [numericSessionId, routeDate]
+      );
+
+      // Same session/date route ekach veli update hou naye.
+      const savedResult = await client.query(
+        `SELECT route_geometry,
+                match_status,
+                match_confidence,
+                matched_point_count,
+                last_point_id,
+                last_captured_at
+         FROM public.field_tracking_matched_routes
+         WHERE session_id = $1
+           AND route_date = $2::date
+         FOR UPDATE`,
+        [numericSessionId, routeDate]
+      );
+
+      const saved = savedResult.rows[0];
+
+      const existingGeometry = saved.route_geometry || null;
+      const existingCount = Number(saved.matched_point_count || 0);
+      const lastPointId = saved.last_point_id == null
+        ? null
+        : BigInt(saved.last_point_id);
+
+      if (!sortedPoints.length) {
+        const emptyResult = {
+          match_status: saved.match_status || "insufficient_points",
+          route_geometry: existingGeometry,
+          match_confidence: saved.match_confidence == null
+            ? null
+            : Number(saved.match_confidence),
+          matched_point_count: existingCount,
+        };
+
+        await client.query("COMMIT");
+        return emptyResult;
+      }
+
+      // New uploads identify karayche using monotonically increasing DB IDs.
+      let newPoints = lastPointId === null
+        ? sortedPoints
+        : sortedPoints.filter(
+            (point) => BigInt(point.id) > lastPointId
+          );
+
+      if (!newPoints.length) {
+        const savedRoute = {
+          match_status: saved.match_status || "insufficient_points",
+          route_geometry: existingGeometry,
+          match_confidence: saved.match_confidence == null
+            ? null
+            : Number(saved.match_confidence),
+          matched_point_count: existingCount,
+        };
+
+        await client.query("COMMIT");
+        return savedRoute;
+      }
+
+      // Offline uploads mule old captured_at points late aale tar
+      // chronological route rebuild karava lagel.
+      const firstNewCaptureTime = Math.min(
+        ...newPoints.map((point) =>
+          new Date(point.captured_at).getTime()
+        )
+      );
+
+      const isOutOfOrder = saved.last_captured_at != null &&
+        firstNewCaptureTime <=
+          new Date(saved.last_captured_at).getTime();
+
+      let pointsToMatch;
+      let isRebuild = false;
+
+      if (lastPointId === null || isOutOfOrder) {
+        pointsToMatch = sortedPoints;
+        isRebuild = isOutOfOrder;
+      } else {
+        // Existing route chya last points cha overlap gheun
+        // navin route continuity maintain kara.
+        const previousPoints = sortedPoints.filter(
+          (point) => BigInt(point.id) <= lastPointId
+        );
+
+        const overlapPoints = previousPoints.slice(-3);
+
+        pointsToMatch = [
+          ...overlapPoints,
+          ...newPoints,
+        ];
+      }
+
+let matchedResult;
+
+if (pointsToMatch.length < 2) {
+  matchedResult = {
+    match_status: existingGeometry ? "partial_match" : "insufficient_points",
+    route_geometry: null,
+    match_confidence: null,
+  };
+} else {
+  matchedResult = await matchSessionRoadRoute(pointsToMatch);
+}
+
+      // OSRM failure/rate limit asel tar watermark advance karu naka.
+      // Next request la same points retry hotil.
+      if (!matchedResult.route_geometry) {
+        const failureResult = {
+          match_status: existingGeometry
+            ? (matchedResult.match_status === "partial_match"
+                ? "partial_match"
+                : saved.match_status)
+            : matchedResult.match_status,
+          route_geometry: existingGeometry,
+          match_confidence: saved.match_confidence == null
+            ? matchedResult.match_confidence
+            : Number(saved.match_confidence),
+          matched_point_count: matchedResult.match_status === "insufficient_points"
+            ? sortedPoints.length
+            : existingGeometry
+              ? sortedPoints.length
+              : existingCount,
+        };
+
+        await client.query(
+          `UPDATE public.field_tracking_matched_routes
+           SET match_status = $3,
+               updated_at = NOW()
+           WHERE session_id = $1
+             AND route_date = $2::date`,
+          [
+            numericSessionId,
+            routeDate,
+            failureResult.match_status || matchedResult.match_status,
+          ]
+        );
+
+        await client.query("COMMIT");
+        return failureResult;
+      }
+
+      const finalGeometry = isRebuild
+        ? matchedResult.route_geometry
+        : appendMatchedRouteGeometry(
+            existingGeometry,
+            matchedResult.route_geometry
+          );
+
+      const previousConfidence = saved.match_confidence == null
+        ? null
+        : Number(saved.match_confidence);
+
+      const incomingConfidence = matchedResult.match_confidence == null
+        ? null
+        : Number(matchedResult.match_confidence);
+
+      const finalConfidence = previousConfidence === null
+        ? incomingConfidence
+        : incomingConfidence === null
+          ? previousConfidence
+          : Math.min(previousConfidence, incomingConfidence);
+
+      const finalStatus = isRebuild || !existingGeometry
+        ? matchedResult.match_status
+        : (
+            saved.match_status === "matched" &&
+            matchedResult.match_status === "matched"
+              ? "matched"
+              : "partial_match"
+          );
+
+      const processedCount = isRebuild
+        ? sortedPoints.length
+        : existingCount + newPoints.length;
+
+      const highestPointId = newPoints.reduce(
+        (highest, point) => {
+          const current = BigInt(point.id);
+          return current > highest ? current : highest;
+        },
+        lastPointId === null ? 0n : lastPointId
+      );
+
+      const latestCapturedAt = sortedPoints.reduce(
+        (latest, point) => {
+          const timestamp = new Date(point.captured_at).getTime();
+          return timestamp > latest ? timestamp : latest;
+        },
+        0
+      );
+
+      await client.query(
+        `UPDATE public.field_tracking_matched_routes
+         SET route_geometry = $3::jsonb,
+             match_status = $4,
+             match_confidence = $5,
+             matched_point_count = $6,
+             last_point_id = $7,
+             last_captured_at = $8::timestamptz,
+             updated_at = NOW()
+         WHERE session_id = $1
+           AND route_date = $2::date`,
+        [
+          numericSessionId,
+          routeDate,
+          JSON.stringify(finalGeometry),
+          finalStatus,
+          finalConfidence,
+          processedCount,
+          highestPointId.toString(),
+          new Date(latestCapturedAt).toISOString(),
+        ]
+      );
+
+      await client.query("COMMIT");
+
+      return {
+        match_status: finalStatus,
+        route_geometry: finalGeometry,
+        match_confidence: finalConfidence,
+        matched_point_count: processedCount,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  })()
     .then((result) => {
       const ttl = result.match_status === "matched"
         ? FIELD_TRACKING_ROUTE_CACHE_TTL_MS
@@ -1133,6 +1747,7 @@ async function getCachedSessionRoadRoute(sessionId, points) {
 
   return request;
 }
+
 
 function splitPointsForRoadMatching(points) {
   const chunks = [];
@@ -1209,6 +1824,8 @@ async function requestOsrmMatchedChunk(points) {
     .map((point) => Math.floor(new Date(point.captured_at).getTime() / 1000))
     .join(";");
 
+  const FIELD_TRACKING_OSRM_MAX_RADIUS_METERS = 10;
+
   const radiuses = points
     .map((point) => {
       const accuracy = point.accuracy_meters == null
@@ -1216,7 +1833,7 @@ async function requestOsrmMatchedChunk(points) {
         : Number(point.accuracy_meters);
 
       return Math.min(
-        FIELD_TRACKING_MATCH_MAX_ACCURACY_METERS,
+        FIELD_TRACKING_OSRM_MAX_RADIUS_METERS,
         Math.max(5, accuracy)
       );
     })
@@ -1250,8 +1867,14 @@ async function requestOsrmMatchedChunk(points) {
       });
 
       if (!response.ok) {
-        const error = new Error(`OSRM returned HTTP ${response.status}`);
+        const responseBody = await response.text();
+
+        const error = new Error(
+          `OSRM returned HTTP ${response.status}: ${responseBody.slice(0, 1000)}`
+        );
+
         error.status = response.status;
+        error.responseBody = responseBody;
         throw error;
       }
 
@@ -1551,10 +2174,11 @@ async function getDailyMatchedRoutes(req) {
     let matchedRoute;
 
     try {
-      matchedRoute = await getCachedSessionRoadRoute(
-        `${sessionKey}:${day.date}`,
-        points
-      );
+matchedRoute = await getCachedSessionRoadRoute(
+  sessionKey,
+  day.date,
+  points
+);
     } catch (error) {
       console.error(
         `Road matching failed for Field Tracking session ${sessionKey}:`,
@@ -1633,7 +2257,7 @@ async function getDailyMapData(req) {
   }
 
   const sessionIds = sessionsResult.rows.map((row) => row.id);
-  const [pointsResult, stopsResult, leadsResult] = await Promise.all([
+  const [pointsResult, stopsResult, leadsResult, interruptionsResult] = await Promise.all([
     pool.query(
       `SELECT *
        FROM public.field_tracking_points
@@ -1674,6 +2298,15 @@ async function getDailyMapData(req) {
        ORDER BY l.submitted_at, l.id`,
       [sessionIds, day.start, day.end]
     ),
+    pool.query(
+      `SELECT i.*
+       FROM public.field_tracking_interruptions i
+       WHERE i.session_id = ANY($1::bigint[])
+         AND i.started_at < $3::timestamptz
+         AND COALESCE(i.resumed_at, $3::timestamptz) > $2::timestamptz
+       ORDER BY i.started_at, i.id`,
+      [sessionIds, day.start, day.end]
+    ),
   ]);
   const syncCursor = pointsResult.rows.reduce(
     (maximum, point) => BigInt(point.id) > maximum ? BigInt(point.id) : maximum,
@@ -1697,6 +2330,12 @@ async function getDailyMapData(req) {
     const key = String(lead.tracking_session_id);
     if (!leadsBySession.has(key)) leadsBySession.set(key, []);
     leadsBySession.get(key).push(lead);
+  }
+  const interruptionsByEmployee = new Map();
+  for (const interruption of interruptionsResult.rows) {
+    const key = String(interruption.employee_id);
+    if (!interruptionsByEmployee.has(key)) interruptionsByEmployee.set(key, []);
+    interruptionsByEmployee.get(key).push(interruption);
   }
 
   const employeesById = new Map();
@@ -1743,6 +2382,31 @@ async function getDailyMapData(req) {
     let stopCount = 0;
     let stopDurationSeconds = 0;
     let leadCount = 0;
+    const interruptionRows = interruptionsByEmployee.get(String(employee.employee_id)) || [];
+    const interruptionDetails = interruptionRows.map((interruption) => {
+      const startMs = Math.max(
+        new Date(interruption.started_at).getTime(),
+        dayStartMs
+      );
+      const endMs = Math.min(
+        new Date(interruption.resumed_at || day.end).getTime(),
+        dayEndMs,
+        Date.now()
+      );
+      const durationSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000));
+      return {
+        status: interruption.status,
+        reason: interruption.reason,
+        started_at: interruption.started_at,
+        detected_at: interruption.detected_at,
+        resumed_at: interruption.resumed_at,
+        duration_seconds: durationSeconds,
+      };
+    });
+    const interruptionDurationSeconds = interruptionDetails.reduce(
+      (total, interruption) => total + interruption.duration_seconds,
+      0
+    );
 
     for (const session of employee.sessions) {
       const startMs = Math.max(new Date(session.started_at).getTime(), dayStartMs);
@@ -1786,6 +2450,9 @@ async function getDailyMapData(req) {
       stop_count: stopCount,
       stop_duration_seconds: stopDurationSeconds,
       lead_count: leadCount,
+      interruption_count: interruptionDetails.length,
+      interruption_duration_seconds: interruptionDurationSeconds,
+      interruption_details: interruptionDetails,
     };
     return employee;
   });
@@ -2437,10 +3104,14 @@ async function exportReport(req) {
 
 module.exports = {
   startSessionExpiryJob,
+  startTrackingHeartbeatJob,
   getStatus,
   startSession,
   stopSession,
   uploadPoints,
+  uploadHeartbeat,
+  uploadTrackingEvents,
+  getTrackingAlerts,
   getHistory,
   getRoute,
   getStops,
