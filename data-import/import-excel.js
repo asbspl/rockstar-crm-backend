@@ -209,9 +209,9 @@ const COLUMN_MAPPINGS = {
     "Contact Number": "contact_number",
     "Address Line 1": "line_1",
     "Address Line 2": "line_2",
-    "Country": "India",
-    "State": "maharashtra",
-    "City": "(city)",
+    "Country": "country",
+    "State": "state",
+    "City": "city",
     "Pin Code": "pin_code",
     "Site Location Mode": "site_location_mode",
     "Site Location Name": "site_location_name",
@@ -221,14 +221,14 @@ const COLUMN_MAPPINGS = {
     "Site Location Map URL": "site_location_map_url",
     "Vehicle Tracking Reference": "vehicle_tracking_reference"
   },
-rate_matrices: {
-    "Client Name": "client_id",
-    "Site Name": "site_id",
-    "Customer Name": "customer_id",
-    "Area": "location_id",
-    "Product Name": "product_id",
+  rate_matrices: {
+    "Client ID": "client_id",
+    "Customer ID": "customer_id",
+    "Site ID": "site_id",
+    "Location ID": "location_id",
+    "Product ID": "product_id",
     "Rate": "rate"
-},
+  },
   quotations: {
     "Quotation No": "quotation_no",
     "Company ID": "company_id",
@@ -492,303 +492,46 @@ async function main() {
       nextId = Number(maxResult.rows[0].next_id);
     }
 
-  
     let inserted = 0;
-    const importedRateMatrixKeys = new Set();
 
     for (let rowIndex = 0; rowIndex < dataRows.length; rowIndex++) {
       const excelRow = dataRows[rowIndex];
       const rowNumber = rowIndex + 2;
       const record = {};
 
-      if (tableName === "rate_matrices") {
-        const getExcelValue = (headerName) => {
-          const index = headers.findIndex(
-            (header) => normalize(header) === normalize(headerName)
-          );
+      for (let i = 0; i < mappedHeaders.length; i++) {
+        const column = mappedHeaders[i];
+        const value = excelRow[i];
 
-          if (index === -1) {
-            throw new Error(
-              `Required Excel column "${headerName}" not found.`
-            );
-          }
+        if (!column || isEmpty(value)) continue;
 
-          return excelRow[index];
-        };
+        let finalValue = value;
 
-        const clientName = String(getExcelValue("Client Name") ?? "").trim();
-        const customerName = String(getExcelValue("Customer Name") ?? "").trim();
-        const siteName = String(getExcelValue("Site Name") ?? "").trim();
-        const areaName = String(getExcelValue("Area") ?? "").trim();
-        const excelProductName = String(getExcelValue("Product Name") ?? "").trim();
-        const rateValue = getExcelValue("Rate");
+        if (column.data_type === "date") {
+          finalValue = normalizeDate(value, XLSX);
+        }
 
         if (
-          !clientName ||
-          !customerName ||
-          !siteName ||
-          !areaName ||
-          !excelProductName ||
-          isEmpty(rateValue)
+          tableName === "employees" &&
+          column.column_name === "status"
         ) {
-          throw new Error(
-            `Row ${rowNumber}: One or more required Excel values are missing.`
-          );
-        }
+          finalValue = String(value).trim().toLowerCase();
 
-        const normalizeSQL = (value) => normalize(value);
-
-        // 1. Resolve Client ID.
-        const clientResult = await client.query(
-          `SELECT id
-           FROM public.clients
-           WHERE regexp_replace(LOWER(BTRIM(client_name)), '[^a-z0-9]', '', 'g') = $1`,
-          [normalizeSQL(clientName)]
-        );
-
-        if (clientResult.rows.length !== 1) {
-          throw new Error(
-            `Row ${rowNumber}: Client "${clientName}" not found uniquely.`
-          );
-        }
-
-        const clientId = clientResult.rows[0].id;
-
-        // 2. Resolve Customer ID under selected Client.
-        const customerResult = await client.query(
-          `SELECT id
-           FROM public.customers
-           WHERE regexp_replace(LOWER(BTRIM(customer_name)), '[^a-z0-9]', '', 'g') = $1
-             AND client_id = $2`,
-          [normalizeSQL(customerName), clientId]
-        );
-
-        if (customerResult.rows.length !== 1) {
-          throw new Error(
-            `Row ${rowNumber}: Customer "${customerName}" not found uniquely under client "${clientName}".`
-          );
-        }
-
-        const customerId = customerResult.rows[0].id;
-
-        // 3. Resolve Site ID under selected Customer.
-        const siteResult = await client.query(
-          `SELECT id
-           FROM public.sites
-           WHERE regexp_replace(LOWER(BTRIM(site_name)), '[^a-z0-9]', '', 'g') = $1
-             AND customer_id = $2
-           ORDER BY id`,
-          [normalizeSQL(siteName), customerId]
-        );
-
-        if (siteResult.rows.length === 0) {
-          throw new Error(
-            `Row ${rowNumber}: Site "${siteName}" not found under customer "${customerName}".`
-          );
-        }
-
-        // Confirmed selections for duplicate site names.
-        const siteOverrides = {
-          "2|aaijicrystalawing": "2",
-          "5|anandmindspaceresidencyphase1": "5",
-        };
-
-        const siteKey = `${customerId}|${normalizeSQL(siteName)}`;
-        let siteId;
-
-        if (siteResult.rows.length === 1) {
-          siteId = siteResult.rows[0].id;
-        } else if (siteOverrides[siteKey]) {
-          const selectedSite = siteResult.rows.find(
-            (site) => String(site.id) === siteOverrides[siteKey]
-          );
-
-          if (!selectedSite) {
+          if (!["active", "inactive", "resign"].includes(finalValue)) {
             throw new Error(
-              `Row ${rowNumber}: Selected site ID ${siteOverrides[siteKey]} not found.`
+              `Row ${rowNumber}: Invalid employee status "${value}". Use Active, Inactive or Resign.`
             );
           }
-
-          siteId = selectedSite.id;
-        } else {
-          throw new Error(
-            `Row ${rowNumber}: Multiple sites found for "${siteName}" under "${customerName}".`
-          );
         }
 
-        // 4. Resolve Location ID.
-        // Confirmed: Vadgaon Budruk maps to Vadgaon ID 77.
-        const locationName =
-          normalizeSQL(areaName) === "vadgaonbudruk"
-            ? "Vadgaon"
-            : areaName;
-
-        const locationResult = await client.query(
-          `SELECT id
-           FROM public.locations
-           WHERE regexp_replace(LOWER(BTRIM(location_name)), '[^a-z0-9]', '', 'g') = $1`,
-          [normalizeSQL(locationName)]
-        );
-
-        if (locationResult.rows.length !== 1) {
-          throw new Error(
-            `Row ${rowNumber}: Location "${areaName}" not found uniquely.`
-          );
-        }
-
-        const locationId = locationResult.rows[0].id;
-
-        if (
-          normalizeSQL(areaName) === "vadgaonbudruk" &&
-          String(locationId) !== "77"
-        ) {
-          throw new Error(
-            `Row ${rowNumber}: Vadgaon Budruk must map to confirmed location ID 77.`
-          );
-        }
-
-        // 5. Resolve Product ID.
-        // Remove Excel prefixes such as B40_ and B20_.
-        const productName = excelProductName
-          .replace(/^[A-Z]+\d+_/i, "")
-          .trim();
-
-        const productResult = await client.query(
-          `SELECT id
-           FROM public.products
-           WHERE regexp_replace(LOWER(BTRIM(product_name)), '[^a-z0-9]', '', 'g') = $1`,
-          [normalizeSQL(productName)]
-        );
-
-        if (productResult.rows.length !== 1) {
-          throw new Error(
-            `Row ${rowNumber}: Product "${excelProductName}" not found uniquely.`
-          );
-        }
-
-        const productId = productResult.rows[0].id;
-
-        // 6. Validate Rate.
-        const rate = Number(
-          String(rateValue).replace(/,/g, "").trim()
-        );
-
-        if (!Number.isFinite(rate) || rate < 0) {
-          throw new Error(
-            `Row ${rowNumber}: Invalid rate "${rateValue}".`
-          );
-        }
-
-        // 7. Check duplicate combination inside Excel.
-        const duplicateKey = [
-          clientId,
-          customerId,
-          siteId,
-          locationId,
-          productId,
-        ].join("|");
-
-        if (importedRateMatrixKeys.has(duplicateKey)) {
-          throw new Error(
-            `Row ${rowNumber}: Duplicate Rate Matrix combination found inside Excel.`
-          );
-        }
-
-        // 8. Check existing LIVE database record.
-        const existingResult = await client.query(
-          `SELECT id
-           FROM public.rate_matrices
-           WHERE client_id = $1
-             AND customer_id = $2
-             AND site_id = $3
-             AND location_id = $4
-             AND product_id = $5
-           LIMIT 1`,
-          [clientId, customerId, siteId, locationId, productId]
-        );
-
-        if (existingResult.rows.length > 0) {
-          throw new Error(
-            `Row ${rowNumber}: Rate Matrix already exists in database (ID ${existingResult.rows[0].id}).`
-          );
-        }
-
-        importedRateMatrixKeys.add(duplicateKey);
-
-        // Final database record.
-        record.client_id = clientId;
-        record.customer_id = customerId;
-        record.site_id = siteId;
-        record.location_id = locationId;
-        record.product_id = productId;
-        record.rate = rate;
-
-      } else {
-        // Existing import logic for all other tables.
-        for (let i = 0; i < mappedHeaders.length; i++) {
-          const column = mappedHeaders[i];
-          const value = excelRow[i];
-
-          if (!column || isEmpty(value)) continue;
-
-          let finalValue = value;
-
-          // Automatically resolve Customer Name to Customer ID for sites.
-          if (
-            tableName === "sites" &&
-            normalize(headers[i]) === "customername"
-          ) {
-            const customerName = String(value).trim();
-
-            const customerResult = await client.query(
-              `SELECT id
-               FROM public.customers
-               WHERE LOWER(BTRIM(customer_name)) = LOWER(BTRIM($1))`,
-              [customerName]
-            );
-
-            if (customerResult.rows.length === 0) {
-              throw new Error(
-                `Row ${rowNumber}: Customer "${customerName}" not found in database.`
-              );
-            }
-
-            if (customerResult.rows.length > 1) {
-              throw new Error(
-                `Row ${rowNumber}: Multiple customers found with name "${customerName}".`
-              );
-            }
-
-            finalValue = customerResult.rows[0].id;
-          }
-
-          if (column.data_type === "date") {
-            finalValue = normalizeDate(value, XLSX);
-          }
-
-          if (
-            tableName === "employees" &&
-            column.column_name === "status"
-          ) {
-            finalValue = String(value).trim().toLowerCase();
-
-            if (!["active", "inactive", "resign"].includes(finalValue)) {
-              throw new Error(
-                `Row ${rowNumber}: Invalid employee status "${value}". Use Active, Inactive or Resign.`
-              );
-            }
-          }
-
-          record[column.column_name] = finalValue;
-        }
+        record[column.column_name] = finalValue;
       }
 
-      // Automatically generate ID if required.
       if (idIsRequired && !excelHasId) {
         record[idColumn.column_name] = nextId++;
       }
 
-      // Validate required database columns.
+      // Validate required columns.
       for (const column of dbColumns) {
         const generated =
           column.is_identity !== "NO" ||
@@ -814,9 +557,7 @@ async function main() {
 
       const values = insertColumns.map((column) => record[column]);
       const columnSQL = insertColumns.map(quoteIdentifier).join(", ");
-      const placeholders = values
-        .map((_, index) => `$${index + 1}`)
-        .join(", ");
+      const placeholders = values.map((_, index) => `$${index + 1}`).join(", ");
 
       await client.query(
         `INSERT INTO public.${quoteIdentifier(tableName)}
@@ -833,20 +574,17 @@ async function main() {
     transactionStarted = false;
 
     console.log("--------------------------------");
-    console.log("IMPORT SUCCESSFUL");
+    console.log(`IMPORT SUCCESSFUL`);
     console.log(`Rows imported: ${inserted}`);
     console.log(`Table: public.${tableName}`);
     console.log("--------------------------------");
-
   } catch (error) {
     if (transactionStarted) {
       await client.query("ROLLBACK");
-      console.log("Transaction rolled back. No partial import retained.");
     }
 
     console.error("\nIMPORT FAILED:", error.message);
     process.exitCode = 1;
-
   } finally {
     await client.end();
   }

@@ -798,11 +798,11 @@ async function uploadHeartbeat(req) {
       gps_status, network_status, location_permission_status, battery_level,
       interruption_started_at, interruption_detected_at, interruption_reason,
       tracking_resumed_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE $4 END,
-             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE NOW() END,
-             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN NULL ELSE $13 END,
-             CASE WHEN $3 IN ('ACTIVE','RESUMED') THEN $4 ELSE NULL END,NOW())
+     VALUES ($1,$2,$3::varchar(48),$4::timestamptz,$5,$6,$7,$8,$9,$10,$11,$12,
+             CASE WHEN $3::varchar(48) IN ('ACTIVE','RESUMED') THEN NULL ELSE $4::timestamptz END,
+             CASE WHEN $3::varchar(48) IN ('ACTIVE','RESUMED') THEN NULL ELSE NOW() END,
+             CASE WHEN $3::varchar(48) IN ('ACTIVE','RESUMED') THEN NULL ELSE $13::text END,
+             CASE WHEN $3::varchar(48) IN ('ACTIVE','RESUMED') THEN $4::timestamptz ELSE NULL END,NOW())
      ON CONFLICT (employee_id) DO UPDATE SET
        session_id = EXCLUDED.session_id,
        status = EXCLUDED.status,
@@ -1311,6 +1311,24 @@ const fieldTrackingMatchChunkInFlight = new Map();
 const FIELD_TRACKING_OSRM_MAX_CONCURRENT = 2;
 const FIELD_TRACKING_OSRM_MAX_QUEUE = 20;
 
+// Persistent road-route gap recovery configuration.
+const FIELD_TRACKING_GAP_RECOVERY_TIMEOUT_MS = 15000;
+const FIELD_TRACKING_GAP_RECOVERY_MAX_ATTEMPTS = 6;
+const FIELD_TRACKING_GAP_RECOVERY_MAX_SNAP_METERS = 100;
+const FIELD_TRACKING_GAP_RECOVERY_MAX_SPEED_MPS = 55;
+const FIELD_TRACKING_GAP_RECOVERY_MAX_STRAIGHT_RATIO = 8;
+
+const FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS = [
+  30000,
+  120000,
+  600000,
+  1800000,
+  3600000,
+];
+
+const fieldTrackingGapRecoveryInFlight = new Map();
+const fieldTrackingGapScanCache = new Map();
+
 let activeOsrmRequests = 0;
 const osrmRequestQueue = [];
 
@@ -1355,6 +1373,171 @@ function getRoutePointsSignature(points) {
 }
 
 
+
+function validateRecoveredRoute(startPoint, endPoint, route, elapsedSeconds) {
+  const coordinates = route?.geometry?.coordinates;
+
+  if (
+    route?.geometry?.type !== "LineString" ||
+    !Array.isArray(coordinates) ||
+    coordinates.length < 2 ||
+    !coordinates.every((coordinate) =>
+      Array.isArray(coordinate) &&
+      Number.isFinite(Number(coordinate[0])) &&
+      Number(coordinate[0]) >= -180 &&
+      Number(coordinate[0]) <= 180 &&
+      Number.isFinite(Number(coordinate[1])) &&
+      Number(coordinate[1]) >= -90 &&
+      Number(coordinate[1]) <= 90
+    )
+  ) {
+    return { accepted: false, reason: "invalid_geometry" };
+  }
+
+  const startSnap = haversineMeters(
+    Number(startPoint.latitude),
+    Number(startPoint.longitude),
+    Number(route.geometry.coordinates[0][1]),
+    Number(route.geometry.coordinates[0][0])
+  );
+
+  const lastCoordinate = coordinates[coordinates.length - 1];
+
+  const endSnap = haversineMeters(
+    Number(endPoint.latitude),
+    Number(endPoint.longitude),
+    Number(lastCoordinate[1]),
+    Number(lastCoordinate[0])
+  );
+
+  if (
+    startSnap > FIELD_TRACKING_GAP_RECOVERY_MAX_SNAP_METERS ||
+    endSnap > FIELD_TRACKING_GAP_RECOVERY_MAX_SNAP_METERS
+  ) {
+    return { accepted: false, reason: "endpoint_snap_too_far" };
+  }
+
+  const routeDistance = Number(route.distance);
+  const routeDuration = Number(route.duration);
+
+  const straightDistance = haversineMeters(
+    Number(startPoint.latitude),
+    Number(startPoint.longitude),
+    Number(endPoint.latitude),
+    Number(endPoint.longitude)
+  );
+
+  if (
+    !Number.isFinite(routeDistance) ||
+    routeDistance <= 0 ||
+    !Number.isFinite(routeDuration) ||
+    routeDuration <= 0
+  ) {
+    return { accepted: false, reason: "invalid_route_metrics" };
+  }
+
+  if (
+    straightDistance > 5 &&
+    routeDistance / straightDistance >
+      FIELD_TRACKING_GAP_RECOVERY_MAX_STRAIGHT_RATIO
+  ) {
+    return { accepted: false, reason: "detour_ratio_too_high" };
+  }
+
+  if (
+    Number.isFinite(elapsedSeconds) &&
+    elapsedSeconds > 0 &&
+    routeDistance / elapsedSeconds >
+      FIELD_TRACKING_GAP_RECOVERY_MAX_SPEED_MPS
+  ) {
+    return { accepted: false, reason: "impossible_average_speed" };
+  }
+
+  return {
+    accepted: true,
+    geometry: {
+      type: "LineString",
+      coordinates: coordinates.map((coordinate) => [
+        Number(coordinate[0]),
+        Number(coordinate[1]),
+      ]),
+    },
+    distanceMeters: routeDistance,
+    durationSeconds: routeDuration,
+    startSnapMeters: startSnap,
+    endSnapMeters: endSnap,
+  };
+}
+
+async function requestOsrmRecoveredRoute(startPoint, endPoint) {
+  const coordinates = [
+    `${Number(startPoint.longitude)},${Number(startPoint.latitude)}`,
+    `${Number(endPoint.longitude)},${Number(endPoint.latitude)}`,
+  ].join(";");
+
+  const url = new URL(
+    `/route/v1/driving/${coordinates}`,
+    FIELD_TRACKING_OSRM_URL
+  );
+
+  url.searchParams.set("overview", "full");
+  url.searchParams.set("geometries", "geojson");
+  url.searchParams.set("steps", "false");
+  url.searchParams.set("alternatives", "false");
+
+  return runOsrmWithLimit(async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      FIELD_TRACKING_GAP_RECOVERY_TIMEOUT_MS
+    );
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const body = await response.text();
+        const error = new Error(
+          `OSRM route returned HTTP ${response.status}: ${body.slice(0, 500)}`
+        );
+        error.status = response.status;
+        throw error;
+      }
+
+      const result = await response.json();
+
+      if (
+        result.code !== "Ok" ||
+        !Array.isArray(result.routes) ||
+        !result.routes.length
+      ) {
+        return {
+          accepted: false,
+          reason: "no_road_route",
+        };
+      }
+
+      const elapsedSeconds = (
+        new Date(endPoint.captured_at).getTime() -
+        new Date(startPoint.captured_at).getTime()
+      ) / 1000;
+
+      return validateRecoveredRoute(
+        startPoint,
+        endPoint,
+        result.routes[0],
+        elapsedSeconds
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+}
+
 function normalizeMatchedRouteGeometry(geometry) {
   if (!geometry || !Array.isArray(geometry.coordinates)) {
     return [];
@@ -1375,71 +1558,218 @@ function normalizeMatchedRouteGeometry(geometry) {
   return [];
 }
 
-function appendMatchedRouteGeometry(existingGeometry, incomingGeometry) {
+function findNearestMatchedCoordinate(line, location) {
+  if (!Array.isArray(line) || !Array.isArray(location)) {
+    return { index: -1, distance: Infinity };
+  }
+
+  let nearestIndex = -1;
+  let nearestDistance = Infinity;
+
+  for (let i = 0; i < line.length; i++) {
+    const coordinate = line[i];
+    const distance = haversineMeters(
+      Number(location[1]),
+      Number(location[0]),
+      Number(coordinate[1]),
+      Number(coordinate[0])
+    );
+
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestIndex = i;
+    }
+  }
+
+  return { index: nearestIndex, distance: nearestDistance };
+}
+
+function appendMatchedRouteGeometry(
+  existingGeometry,
+  incomingGeometry,
+  matchedSegments = [],
+  anchorPointId = null
+) {
   const existingLines = normalizeMatchedRouteGeometry(existingGeometry)
     .map((line) => line.map((coordinate) => [...coordinate]));
 
-  const incomingLines = normalizeMatchedRouteGeometry(incomingGeometry);
+  const segments = Array.isArray(matchedSegments)
+    ? matchedSegments.filter((segment) =>
+        Array.isArray(segment.coordinates) &&
+        segment.coordinates.length >= 2 &&
+        Array.isArray(segment.tracepoints)
+      )
+    : [];
 
-  if (!existingLines.length) {
-    return incomingLines.length
-      ? { type: "MultiLineString", coordinates: incomingLines }
-      : null;
+  if (!segments.length) {
+    const incomingLines = normalizeMatchedRouteGeometry(incomingGeometry);
+    return {
+      geometry: {
+        type: "MultiLineString",
+        coordinates: [
+          ...existingLines,
+          ...incomingLines.map((line) =>
+            line.map((coordinate) => [...coordinate])
+          ),
+        ],
+      },
+      continuityVerified: !existingLines.length,
+    };
   }
 
-  for (const incomingLine of incomingLines) {
+  let anchorFound = existingLines.length === 0;
+  let previousSegment = null;
+  let continuityVerified = true;
+
+  for (const segment of segments) {
+    const line = segment.coordinates;
+    const tracepoints = segment.tracepoints;
+
     if (!existingLines.length) {
-      existingLines.push(incomingLine.map((coordinate) => [...coordinate]));
+      existingLines.push(line.map((coordinate) => [...coordinate]));
+      previousSegment = segment;
       continue;
     }
 
-    const lastExistingLine = existingLines[existingLines.length - 1];
-    const lastCoordinate = lastExistingLine[lastExistingLine.length - 1];
+    if (!anchorFound) {
+      const anchor = tracepoints.find(
+        (tracepoint) =>
+          tracepoint.pointId != null &&
+          String(tracepoint.pointId) === String(anchorPointId) &&
+          Array.isArray(tracepoint.snappedLocation)
+      );
 
-    let nearestIndex = -1;
-    let nearestDistance = Infinity;
+      if (!anchor) {
+        continue;
+      }
 
-    for (let i = 0; i < incomingLine.length; i++) {
-      const coordinate = incomingLine[i];
+      const lastLine = existingLines[existingLines.length - 1];
+      const lastCoordinate = lastLine[lastLine.length - 1];
 
-      const distance = haversineMeters(
+      const oldEndpointDistance = haversineMeters(
         Number(lastCoordinate[1]),
         Number(lastCoordinate[0]),
-        Number(coordinate[1]),
-        Number(coordinate[0])
+        Number(anchor.snappedLocation[1]),
+        Number(anchor.snappedLocation[0])
       );
 
-      if (distance < nearestDistance) {
-        nearestDistance = distance;
-        nearestIndex = i;
+      const nearest = findNearestMatchedCoordinate(
+        line,
+        anchor.snappedLocation
+      );
+
+      anchorFound = true;
+      previousSegment = segment;
+
+      if (
+        oldEndpointDistance <= 30 &&
+        nearest.index >= 0 &&
+        nearest.distance <= 30 &&
+        nearest.index < line.length - 1
+      ) {
+        lastLine.push(
+          ...line.slice(nearest.index + 1).map(
+            (coordinate) => [...coordinate]
+          )
+        );
+      } else {
+        existingLines.push(line.map((coordinate) => [...coordinate]));
+        continuityVerified = false;
+      }
+
+      continue;
+    }
+
+    const sharedPoints = tracepoints
+      .filter((currentTracepoint) =>
+        currentTracepoint.pointId &&
+        Array.isArray(currentTracepoint.snappedLocation)
+      )
+      .map((currentTracepoint) => {
+        const previousTracepoint = previousSegment?.tracepoints?.find(
+          (item) =>
+            item.pointId === currentTracepoint.pointId &&
+            Array.isArray(item.snappedLocation)
+        );
+
+        return previousTracepoint
+          ? {
+              previous: previousTracepoint,
+              current: currentTracepoint,
+            }
+          : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) =>
+        b.current.inputIndex - a.current.inputIndex
+      );
+
+    // Don chunks madhla latest common GPS point anchor mhanun vapra.
+    const sharedPoint = sharedPoints[0] || null;
+
+    const lastLine = existingLines[existingLines.length - 1];
+    const lastCoordinate = lastLine[lastLine.length - 1];
+
+    if (sharedPoint) {
+      const sharedDistance = haversineMeters(
+        Number(sharedPoint.previous.snappedLocation[1]),
+        Number(sharedPoint.previous.snappedLocation[0]),
+        Number(sharedPoint.current.snappedLocation[1]),
+        Number(sharedPoint.current.snappedLocation[0])
+      );
+
+      const endpointDistance = haversineMeters(
+        Number(lastCoordinate[1]),
+        Number(lastCoordinate[0]),
+        Number(sharedPoint.current.snappedLocation[1]),
+        Number(sharedPoint.current.snappedLocation[0])
+      );
+
+      const nearest = findNearestMatchedCoordinate(
+        line,
+        sharedPoint.current.snappedLocation
+      );
+
+      if (
+        sharedDistance <= 30 &&
+        endpointDistance <= 30 &&
+        nearest.index >= 0 &&
+        nearest.distance <= 30 &&
+        nearest.index < line.length - 1
+      ) {
+        lastLine.push(
+          ...line.slice(nearest.index + 1).map(
+            (coordinate) => [...coordinate]
+          )
+        );
+        previousSegment = segment;
+        continue;
       }
     }
 
-    // Overlap point existing route la close asel tar duplicate overlap skip kara.
-    if (nearestIndex >= 0 && nearestDistance <= 30) {
-      const remainingCoordinates = incomingLine
-        .slice(nearestIndex + 1)
-        .map((coordinate) => [...coordinate]);
-
-      lastExistingLine.push(...remainingCoordinates);
-    } else {
-      // Actual road connection confirm nasel tar separate segment theva.
-      // Straight line create karu naka.
-      existingLines.push(
-        incomingLine.map((coordinate) => [...coordinate])
-      );
-    }
+    // Connection verify nahi zala: separate road segment, no fake line.
+    existingLines.push(line.map((coordinate) => [...coordinate]));
+    previousSegment = segment;
+    continuityVerified = false;
   }
 
-  return existingLines.length
-    ? {
-        type: "MultiLineString",
-        coordinates: existingLines,
-      }
-    : null;
+  if (!anchorFound) {
+    // Existing endpoint la overlap match nahi: incoming geometry separate theva.
+    for (const segment of segments) {
+      existingLines.push(
+        segment.coordinates.map((coordinate) => [...coordinate])
+      );
+    }
+    continuityVerified = false;
+  }
+
+  return {
+    geometry: existingLines.length
+      ? { type: "MultiLineString", coordinates: existingLines }
+      : null,
+    continuityVerified,
+  };
 }
-
-
 
 async function getCachedSessionRoadRoute(sessionId, routeDate, points) {
   const numericSessionId = Number(sessionId);
@@ -1629,12 +1959,17 @@ if (pointsToMatch.length < 2) {
         return failureResult;
       }
 
-      const finalGeometry = isRebuild
-        ? matchedResult.route_geometry
-        : appendMatchedRouteGeometry(
-            existingGeometry,
-            matchedResult.route_geometry
-          );
+      const mergeResult = appendMatchedRouteGeometry(
+        isRebuild ? null : existingGeometry,
+        matchedResult.route_geometry,
+        matchedResult.matched_segments || [],
+        isRebuild || lastPointId === null
+          ? null
+          : String(lastPointId)
+      );
+
+      const finalGeometry = mergeResult.geometry;
+      const continuityVerified = mergeResult.continuityVerified;
 
       const previousConfidence = saved.match_confidence == null
         ? null
@@ -1650,14 +1985,16 @@ if (pointsToMatch.length < 2) {
           ? previousConfidence
           : Math.min(previousConfidence, incomingConfidence);
 
-      const finalStatus = isRebuild || !existingGeometry
-        ? matchedResult.match_status
-        : (
-            saved.match_status === "matched" &&
-            matchedResult.match_status === "matched"
-              ? "matched"
-              : "partial_match"
-          );
+      const finalStatus = !continuityVerified
+        ? "partial_match"
+        : isRebuild || !existingGeometry
+          ? matchedResult.match_status
+          : (
+              saved.match_status === "matched" &&
+              matchedResult.match_status === "matched"
+                ? "matched"
+                : "partial_match"
+            );
 
       const processedCount = isRebuild
         ? sortedPoints.length
@@ -1751,15 +2088,16 @@ if (pointsToMatch.length < 2) {
 
 function splitPointsForRoadMatching(points) {
   const chunks = [];
+  const matchablePoints = new Set();
   let current = [];
-  let matchablePointCount = 0;
 
-  const flushCurrent = () => {
+  const flushCurrent = (preserveOverlap = false) => {
     if (current.length >= 2) {
       chunks.push(current);
-      matchablePointCount += current.length;
+      current.forEach((point) => matchablePoints.add(point));
     }
-    current = [];
+
+    current = preserveOverlap ? current.slice(-2) : [];
   };
 
   for (const point of points) {
@@ -1769,6 +2107,7 @@ function splitPointsForRoadMatching(points) {
     const accuracy = point.accuracy_meters == null
       ? null
       : Number(point.accuracy_meters);
+
     if (
       !Number.isFinite(latitude) ||
       latitude < -90 ||
@@ -1788,33 +2127,40 @@ function splitPointsForRoadMatching(points) {
     }
 
     const previous = current[current.length - 1];
+
     if (previous) {
       const gapSeconds = (
         capturedAt - new Date(previous.captured_at).getTime()
       ) / 1000;
+
       const distanceMeters = haversineMeters(
         Number(previous.latitude),
         Number(previous.longitude),
         latitude,
         longitude
       );
+
       if (
         gapSeconds <= 0 ||
         gapSeconds > FIELD_TRACKING_MATCH_MAX_GAP_SECONDS ||
-        distanceMeters / gapSeconds > FIELD_TRACKING_MATCH_MAX_SPEED_MPS ||
-        current.length >= FIELD_TRACKING_MATCH_MAX_POINTS
+        distanceMeters / gapSeconds > FIELD_TRACKING_MATCH_MAX_SPEED_MPS
       ) {
         flushCurrent();
+      } else if (current.length >= FIELD_TRACKING_MATCH_MAX_POINTS) {
+        flushCurrent(true);
       }
     }
+
     current.push(point);
   }
 
   flushCurrent();
 
-  return { chunks, matchablePointCount };
+  return {
+    chunks,
+    matchablePointCount: matchablePoints.size,
+  };
 }
-
 async function requestOsrmMatchedChunk(points) {
   const coordinates = points
     .map((point) => `${Number(point.longitude)},${Number(point.latitude)}`)
@@ -1879,36 +2225,117 @@ async function requestOsrmMatchedChunk(points) {
       }
 
       const result = await response.json();
-      if (result.code !== "Ok" || !Array.isArray(result.matchings)) return [];
+
+      if (
+        result.code !== "Ok" ||
+        !Array.isArray(result.matchings)
+      ) {
+        return [];
+      }
+
+      const tracepoints = Array.isArray(result.tracepoints)
+        ? result.tracepoints
+        : [];
 
       return result.matchings
-        .filter((matching) =>
-          matching.geometry?.type === "LineString" &&
-          Array.isArray(matching.geometry.coordinates) &&
-          matching.geometry.coordinates.length >= 2 &&
-          matching.geometry.coordinates.every((coordinate) =>
-            Array.isArray(coordinate) &&
-            Number.isFinite(Number(coordinate[0])) &&
-            Number(coordinate[0]) >= -180 &&
-            Number(coordinate[0]) <= 180 &&
-            Number.isFinite(Number(coordinate[1])) &&
-            Number(coordinate[1]) >= -90 &&
-            Number(coordinate[1]) <= 90
-          )
-        )
-        .map((matching) => ({
-          coordinates: matching.geometry.coordinates.map((coordinate) => [
+        .map((matching, matchingIndex) => {
+          const coordinates = matching.geometry?.coordinates;
+
+          if (
+            matching.geometry?.type !== "LineString" ||
+            !Array.isArray(coordinates) ||
+            coordinates.length < 2 ||
+            !coordinates.every((coordinate) =>
+              Array.isArray(coordinate) &&
+              Number.isFinite(Number(coordinate[0])) &&
+              Number(coordinate[0]) >= -180 &&
+              Number(coordinate[0]) <= 180 &&
+              Number.isFinite(Number(coordinate[1])) &&
+              Number(coordinate[1]) >= -90 &&
+              Number(coordinate[1]) <= 90
+            )
+          ) {
+            return null;
+          }
+
+          const confidence = Number(matching.confidence);
+
+          if (
+            !Number.isFinite(confidence) ||
+            confidence < 0 ||
+            confidence > 1
+          ) {
+            return null;
+          }
+
+          const mappedTracepoints = tracepoints
+            .map((tracepoint, inputIndex) => {
+              if (
+                !tracepoint ||
+                Number(tracepoint.matchings_index) !== matchingIndex ||
+                !Number.isInteger(Number(tracepoint.waypoint_index)) ||
+                !points[inputIndex]
+              ) {
+                return null;
+              }
+
+              const snappedLocation = tracepoint.location;
+
+              if (
+                !Array.isArray(snappedLocation) ||
+                snappedLocation.length < 2 ||
+                !Number.isFinite(Number(snappedLocation[0])) ||
+                !Number.isFinite(Number(snappedLocation[1])) ||
+                Number(snappedLocation[0]) < -180 ||
+                Number(snappedLocation[0]) > 180 ||
+                Number(snappedLocation[1]) < -90 ||
+                Number(snappedLocation[1]) > 90
+              ) {
+                return null;
+              }
+
+              return {
+                pointId: points[inputIndex].id == null
+                  ? null
+                  : String(points[inputIndex].id),
+                inputIndex,
+                waypointIndex: Number(tracepoint.waypoint_index),
+                snappedLocation: [
+                  Number(snappedLocation[0]),
+                  Number(snappedLocation[1]),
+                ],
+              };
+            })
+            .filter(Boolean)
+            .sort((a, b) =>
+              a.waypointIndex - b.waypointIndex ||
+              a.inputIndex - b.inputIndex
+            );
+
+          const pointIds = [
+            ...new Set(
+              mappedTracepoints
+                .map((tracepoint) => tracepoint.pointId)
+                .filter(Boolean)
+            ),
+          ];
+
+          return {
+            coordinates: coordinates.map((coordinate) => [
               Number(coordinate[0]),
               Number(coordinate[1]),
-          ]),
-          confidence: Number(matching.confidence),
-        }))
-        .filter((matching) =>
-          matching.coordinates.length >= 2 &&
-          Number.isFinite(matching.confidence) &&
-          matching.confidence >= 0 &&
-          matching.confidence <= 1
-        );
+            ]),
+            confidence,
+            matchingIndex,
+            pointIds,
+            inputPointIndexes: mappedTracepoints.map(
+              (tracepoint) => tracepoint.inputIndex
+            ),
+            tracepoints: mappedTracepoints,
+            tracepointCount: mappedTracepoints.length,
+          };
+        })
+        .filter(Boolean);
     } finally {
       clearTimeout(timeout);
     }
@@ -2072,8 +2499,433 @@ async function matchSessionRoadRoute(points) {
       type: "MultiLineString",
       coordinates: matchedSegments.map((segment) => segment.coordinates),
     },
+    matched_segments: matchedSegments,
     match_confidence: confidence,
     matched_point_count: points.length,
+  };
+}
+
+
+async function scanSessionRouteGaps(points) {
+  const sortedPoints = [...points].sort((a, b) =>
+    new Date(a.captured_at).getTime() -
+      new Date(b.captured_at).getTime() ||
+    Number(a.id) - Number(b.id)
+  );
+
+  if (sortedPoints.length < 2) {
+    return [];
+  }
+
+  const signature = getRoutePointsSignature(sortedPoints);
+  const cached = fieldTrackingGapScanCache.get(signature);
+
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.candidates;
+  }
+
+  if (cached) {
+    fieldTrackingGapScanCache.delete(signature);
+  }
+
+  const { chunks } = splitPointsForRoadMatching(sortedPoints);
+  const coveredPairs = new Set();
+
+  // A failed Match API request must not be interpreted as proof
+  // that every pair in that chunk is an actual route gap.
+  const chunkResults = await Promise.all(
+    chunks.map((chunk) => getCachedOsrmMatchedChunk(chunk))
+  );
+
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunk = chunks[chunkIndex];
+    const matches = chunkResults[chunkIndex] || [];
+
+    for (const segment of matches) {
+      if (
+        !Number.isFinite(Number(segment.confidence)) ||
+        Number(segment.confidence) < FIELD_TRACKING_MIN_MATCH_CONFIDENCE
+      ) {
+        continue;
+      }
+
+      const tracepoints = [...(segment.tracepoints || [])]
+        .filter((tracepoint) =>
+          tracepoint.pointId != null &&
+          Number.isInteger(tracepoint.inputIndex) &&
+          Number.isInteger(tracepoint.waypointIndex)
+        )
+        .sort((a, b) => a.inputIndex - b.inputIndex);
+
+      for (let index = 1; index < tracepoints.length; index += 1) {
+        const previous = tracepoints[index - 1];
+        const current = tracepoints[index];
+
+        if (
+          current.inputIndex !== previous.inputIndex + 1 ||
+          current.waypointIndex !== previous.waypointIndex + 1
+        ) {
+          continue;
+        }
+
+        const startPoint = chunk[previous.inputIndex];
+        const endPoint = chunk[current.inputIndex];
+
+        if (!startPoint || !endPoint) continue;
+
+        coveredPairs.add(`${String(startPoint.id)}:${String(endPoint.id)}`);
+      }
+    }
+  }
+
+  const candidates = [];
+
+  for (let index = 1; index < sortedPoints.length; index += 1) {
+    const startPoint = sortedPoints[index - 1];
+    const endPoint = sortedPoints[index];
+
+    const startLatitude = Number(startPoint.latitude);
+    const startLongitude = Number(startPoint.longitude);
+    const endLatitude = Number(endPoint.latitude);
+    const endLongitude = Number(endPoint.longitude);
+
+    const validCoordinates =
+      Number.isFinite(startLatitude) &&
+      startLatitude >= -90 &&
+      startLatitude <= 90 &&
+      Number.isFinite(startLongitude) &&
+      startLongitude >= -180 &&
+      startLongitude <= 180 &&
+      Number.isFinite(endLatitude) &&
+      endLatitude >= -90 &&
+      endLatitude <= 90 &&
+      Number.isFinite(endLongitude) &&
+      endLongitude >= -180 &&
+      endLongitude <= 180;
+
+    const startTime = new Date(startPoint.captured_at).getTime();
+    const endTime = new Date(endPoint.captured_at).getTime();
+
+    if (
+      !validCoordinates ||
+      !Number.isFinite(startTime) ||
+      !Number.isFinite(endTime) ||
+      startPoint.id == null ||
+      endPoint.id == null
+    ) {
+      continue;
+    }
+
+    const pairKey = `${String(startPoint.id)}:${String(endPoint.id)}`;
+
+    if (coveredPairs.has(pairKey)) {
+      continue;
+    }
+
+    candidates.push({
+      startPoint,
+      endPoint,
+      gapSeconds: (endTime - startTime) / 1000,
+      straightDistanceMeters: haversineMeters(
+        startLatitude,
+        startLongitude,
+        endLatitude,
+        endLongitude
+      ),
+    });
+  }
+
+  fieldTrackingGapScanCache.set(signature, {
+    candidates,
+    expiresAt: Date.now() + FIELD_TRACKING_ROUTE_CACHE_TTL_MS,
+  });
+
+  while (fieldTrackingGapScanCache.size > 500) {
+    const oldestKey = fieldTrackingGapScanCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    fieldTrackingGapScanCache.delete(oldestKey);
+  }
+
+  return candidates;
+}
+
+
+async function persistSessionRouteGapCandidates(sessionId, routeDate, points) {
+  const candidates = await scanSessionRouteGaps(points);
+
+  if (!candidates.length) {
+    return { candidate_count: 0 };
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    for (const candidate of candidates) {
+      const { startPoint, endPoint } = candidate;
+
+      const gapKey = crypto.createHash("sha256")
+        .update([
+          String(sessionId),
+          String(startPoint.id),
+          String(endPoint.id),
+          new Date(startPoint.captured_at).toISOString(),
+          new Date(endPoint.captured_at).toISOString(),
+        ].join(":"))
+        .digest("hex");
+
+      await client.query(
+        `INSERT INTO public.field_tracking_route_gap_recoveries (
+           session_id,
+           route_date,
+           gap_key,
+           start_point_id,
+           end_point_id,
+           start_captured_at,
+           end_captured_at,
+           start_latitude,
+           start_longitude,
+           end_latitude,
+           end_longitude,
+           status,
+           next_attempt_at
+         )
+         VALUES (
+           $1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+           'pending',
+           NOW()
+         )
+         ON CONFLICT (session_id, route_date, gap_key)
+         DO NOTHING`,
+        [
+          sessionId,
+          routeDate,
+          gapKey,
+          startPoint.id,
+          endPoint.id,
+          startPoint.captured_at,
+          endPoint.captured_at,
+          Number(startPoint.latitude),
+          Number(startPoint.longitude),
+          Number(endPoint.latitude),
+          Number(endPoint.longitude),
+        ]
+      );
+    }
+
+    await client.query("COMMIT");
+
+    return {
+      candidate_count: candidates.length,
+    };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+
+async function processSessionRouteGapRecoveries(sessionId, routeDate, points) {
+  await persistSessionRouteGapCandidates(sessionId, routeDate, points);
+
+  const candidates = await scanSessionRouteGaps(points);
+
+
+  // Claim due rows atomically. The temporary next_attempt_at lease
+  // prevents another worker from claiming the same row simultaneously.
+  const client = await pool.connect();
+  let claimedRows = [];
+
+  try {
+    await client.query("BEGIN");
+
+    const dueResult = await client.query(
+      `SELECT id
+       FROM public.field_tracking_route_gap_recoveries
+       WHERE session_id = $1
+         AND route_date = $2::date
+         AND status IN ('pending', 'retry_wait')
+         AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+         AND attempt_count < $3
+       ORDER BY start_captured_at, id
+       LIMIT 10
+       FOR UPDATE SKIP LOCKED`,
+      [
+        sessionId,
+        routeDate,
+        FIELD_TRACKING_GAP_RECOVERY_MAX_ATTEMPTS,
+      ]
+    );
+
+    if (dueResult.rows.length) {
+      const ids = dueResult.rows.map((row) => row.id);
+
+      const claimResult = await client.query(
+        `UPDATE public.field_tracking_route_gap_recoveries
+         SET status = 'retry_wait',
+             attempt_count = attempt_count + 1,
+             next_attempt_at = NOW() + INTERVAL '2 minutes',
+             updated_at = NOW()
+         WHERE id = ANY($1::bigint[])
+         RETURNING *`,
+        [ids]
+      );
+
+      claimedRows = claimResult.rows;
+    }
+
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  for (const gap of claimedRows) {
+    const inFlightKey = `${sessionId}:${routeDate}:${gap.gap_key}`;
+
+    if (fieldTrackingGapRecoveryInFlight.has(inFlightKey)) {
+      continue;
+    }
+
+    fieldTrackingGapRecoveryInFlight.set(inFlightKey, true);
+
+    try {
+      const startPoint = {
+        id: gap.start_point_id,
+        latitude: gap.start_latitude,
+        longitude: gap.start_longitude,
+        captured_at: gap.start_captured_at,
+      };
+
+      const endPoint = {
+        id: gap.end_point_id,
+        latitude: gap.end_latitude,
+        longitude: gap.end_longitude,
+        captured_at: gap.end_captured_at,
+      };
+
+      const result = await requestOsrmRecoveredRoute(
+        startPoint,
+        endPoint
+      );
+
+      if (!result.accepted) {
+        await pool.query(
+          `UPDATE public.field_tracking_route_gap_recoveries
+           SET status = 'rejected',
+               next_attempt_at = NULL,
+               last_error = $2,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [gap.id, result.reason || "route_not_reliable"]
+        );
+
+        continue;
+      }
+
+      await pool.query(
+        `UPDATE public.field_tracking_route_gap_recoveries
+         SET status = 'recovered',
+             recovered_geometry = $2::jsonb,
+             recovery_distance_meters = $3,
+             recovery_duration_seconds = $4,
+             recovery_confidence = NULL,
+             last_error = NULL,
+             next_attempt_at = NULL,
+             recovered_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          gap.id,
+          JSON.stringify(result.geometry),
+          result.distanceMeters,
+          result.durationSeconds,
+        ]
+      );
+    } catch (error) {
+      const attemptCount = Number(gap.attempt_count);
+      const exhausted =
+        attemptCount >= FIELD_TRACKING_GAP_RECOVERY_MAX_ATTEMPTS;
+
+      const retryDelay =
+        FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS[
+          Math.min(
+            Math.max(attemptCount - 1, 0),
+            FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS.length - 1
+          )
+        ];
+
+      await pool.query(
+        `UPDATE public.field_tracking_route_gap_recoveries
+         SET status = $2,
+             next_attempt_at = CASE
+               WHEN $2 = 'retry_wait'
+               THEN NOW() + ($3::bigint * INTERVAL '1 millisecond')
+               ELSE NULL
+             END,
+             last_error = $4,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          gap.id,
+          exhausted ? "rejected" : "retry_wait",
+          retryDelay,
+          String(error.message || error).slice(0, 2000),
+        ]
+      );
+
+      console.warn(
+        `Field Tracking gap recovery failed for gap ${gap.gap_key}:`,
+        error.message
+      );
+    } finally {
+      fieldTrackingGapRecoveryInFlight.delete(inFlightKey);
+    }
+  }
+
+  const recoveredResult = await pool.query(
+    `SELECT gap_key,
+            start_point_id,
+            end_point_id,
+            recovered_geometry,
+            recovery_distance_meters,
+            recovery_duration_seconds,
+            recovered_at
+     FROM public.field_tracking_route_gap_recoveries
+     WHERE session_id = $1
+       AND route_date = $2::date
+       AND status = 'recovered'
+     ORDER BY start_captured_at, id`,
+    [sessionId, routeDate]
+  );
+
+  const pendingResult = await pool.query(
+    `SELECT COUNT(*)::integer AS pending_count,
+            MIN(next_attempt_at) AS next_attempt_at
+     FROM public.field_tracking_route_gap_recoveries
+     WHERE session_id = $1
+       AND route_date = $2::date
+       AND status IN ('pending', 'retry_wait')`,
+    [sessionId, routeDate]
+  );
+
+  return {
+    recovered_segments: recoveredResult.rows.map((row) => ({
+      gap_key: row.gap_key,
+      start_point_id: Number(row.start_point_id),
+      end_point_id: Number(row.end_point_id),
+      geometry: row.recovered_geometry,
+      distance_meters: row.recovery_distance_meters,
+      duration_seconds: row.recovery_duration_seconds,
+      recovered_at: row.recovered_at,
+    })),
+    recovery_pending: Number(pendingResult.rows[0]?.pending_count || 0) > 0,
+    recovery_next_attempt_at: pendingResult.rows[0]?.next_attempt_at || null,
   };
 }
 
@@ -2193,9 +3045,29 @@ matchedRoute = await getCachedSessionRoadRoute(
       };
     }
 
+    let gapRecovery = {
+      recovered_segments: [],
+      recovery_pending: false,
+      recovery_next_attempt_at: null,
+    };
+
+    try {
+      gapRecovery = await processSessionRouteGapRecoveries(
+        sessionKey,
+        day.date,
+        points
+      );
+    } catch (error) {
+      console.error(
+        `Route gap recovery failed for Field Tracking session ${sessionKey}:`,
+        error.message
+      );
+    }
+
     employeesById.get(employeeKey).sessions.push({
       session_id: Number(session.session_id),
       ...matchedRoute,
+      ...gapRecovery,
     });
   }
 
@@ -3131,4 +4003,7 @@ module.exports = {
   updateLead,
   updateLeadStatus,
   exportReport,
+  __testables: {
+    appendMatchedRouteGeometry,
+  },
 };
