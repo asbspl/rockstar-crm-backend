@@ -45,10 +45,10 @@ const CUSTOMER_FIELDS = [
     "vehicle_tracking_reference",
 
     // Uploaded file fields
-    "visiting_card_front",
-    "visiting_card_back",
-    "shop_front",
-    "shop_back",
+// Uploaded file fields
+"visiting_card_front",
+"visiting_card_back",
+"form_photo",
 ];
 
 /**
@@ -135,7 +135,7 @@ async function list({
 } = {}) {
     const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
     const safeLimit = Math.min(
-        100,
+        5000,
         Math.max(1, Number.parseInt(limit, 10) || 10)
     );
 

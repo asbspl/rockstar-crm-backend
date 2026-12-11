@@ -26,18 +26,11 @@ const allowedFields = [
     "location_longitude",
     "location_map_url",
     "vehicle_tracking_reference",
-    "visiting_card_front",
-    "visiting_card_back",
-    "shop_front",
-    "shop_back",
+"visiting_card_front",
+"visiting_card_back",
+"form_photo",
 ];
 
-const fileFields = [
-    "visiting_card_front",
-    "visiting_card_back",
-    "shop_front",
-    "shop_back",
-];
 
 function pickFields(source, fields) {
     const result = {};
@@ -55,12 +48,12 @@ function pickFields(source, fields) {
 }
 
 
+
 function addUploadedFilePaths(data, req) {
     const fileFields = [
         "visiting_card_front",
         "visiting_card_back",
-        "shop_front",
-        "shop_back",
+        "form_photo",
     ];
 
     for (const field of fileFields) {
@@ -77,6 +70,7 @@ function addUploadedFilePaths(data, req) {
 }
 
 
+
 exports.list = asyncHandler(async (req, res) => {
     const result = await customerService.listCustomers({
         search: req.query.search,
@@ -91,6 +85,7 @@ exports.list = asyncHandler(async (req, res) => {
         pagination: result.pagination,
     });
 });
+
 
 exports.getById = asyncHandler(async (req, res) => {
     const customer = await customerService.getCustomerById(req.params.id);
