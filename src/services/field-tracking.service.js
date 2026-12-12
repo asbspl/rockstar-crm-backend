@@ -2533,9 +2533,30 @@ async function scanSessionRouteGaps(points) {
 
   // A failed Match API request must not be interpreted as proof
   // that every pair in that chunk is an actual route gap.
-  const chunkResults = await Promise.all(
-    chunks.map((chunk) => getCachedOsrmMatchedChunk(chunk))
-  );
+const chunkResults = new Array(chunks.length);
+let nextChunkIndex = 0;
+
+const worker = async () => {
+  while (nextChunkIndex < chunks.length) {
+    const chunkIndex = nextChunkIndex++;
+
+    chunkResults[chunkIndex] = await getCachedOsrmMatchedChunk(
+      chunks[chunkIndex]
+    );
+  }
+};
+
+await Promise.all(
+  Array.from(
+    {
+      length: Math.min(
+        FIELD_TRACKING_OSRM_MAX_CONCURRENT,
+        chunks.length
+      ),
+    },
+    () => worker()
+  )
+);
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
     const chunk = chunks[chunkIndex];
@@ -2616,6 +2637,12 @@ async function scanSessionRouteGaps(points) {
       continue;
     }
 
+        const gapSeconds = (endTime - startTime) / 1000;
+
+    if (gapSeconds <= 30) {
+      continue;
+    }
+
     const pairKey = `${String(startPoint.id)}:${String(endPoint.id)}`;
 
     if (coveredPairs.has(pairKey)) {
@@ -2625,7 +2652,7 @@ async function scanSessionRouteGaps(points) {
     candidates.push({
       startPoint,
       endPoint,
-      gapSeconds: (endTime - startTime) / 1000,
+      gapSeconds,
       straightDistanceMeters: haversineMeters(
         startLatitude,
         startLongitude,
@@ -2730,8 +2757,6 @@ async function persistSessionRouteGapCandidates(sessionId, routeDate, points) {
 
 async function processSessionRouteGapRecoveries(sessionId, routeDate, points) {
   await persistSessionRouteGapCandidates(sessionId, routeDate, points);
-
-  const candidates = await scanSessionRouteGaps(points);
 
 
   // Claim due rows atomically. The temporary next_attempt_at lease
@@ -2848,35 +2873,47 @@ async function processSessionRouteGapRecoveries(sessionId, routeDate, points) {
         ]
       );
     } catch (error) {
-      const attemptCount = Number(gap.attempt_count);
-      const exhausted =
-        attemptCount >= FIELD_TRACKING_GAP_RECOVERY_MAX_ATTEMPTS;
+const attemptCount = Number(gap.attempt_count);
 
-      const retryDelay =
-        FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS[
-          Math.min(
-            Math.max(attemptCount - 1, 0),
-            FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS.length - 1
-          )
-        ];
+const queueFull =
+  error.message === "OSRM request queue is full.";
+
+const exhausted =
+  !queueFull &&
+  attemptCount >= FIELD_TRACKING_GAP_RECOVERY_MAX_ATTEMPTS;
+
+const retryDelay = queueFull
+  ? 30000
+  : FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS[
+      Math.min(
+        Math.max(attemptCount - 1, 0),
+        FIELD_TRACKING_GAP_RECOVERY_RETRY_DELAYS_MS.length - 1
+      )
+    ];
+
 
       await pool.query(
         `UPDATE public.field_tracking_route_gap_recoveries
-         SET status = $2,
-             next_attempt_at = CASE
-               WHEN $2 = 'retry_wait'
-               THEN NOW() + ($3::bigint * INTERVAL '1 millisecond')
-               ELSE NULL
-             END,
-             last_error = $4,
-             updated_at = NOW()
+SET status = $2,
+    attempt_count = CASE
+      WHEN $5 THEN GREATEST(attempt_count - 1, 0)
+      ELSE attempt_count
+    END,
+    next_attempt_at = CASE
+      WHEN $2 = 'retry_wait'
+      THEN NOW() + ($3::bigint * INTERVAL '1 millisecond')
+      ELSE NULL
+    END,
+    last_error = $4,
+    updated_at = NOW()
          WHERE id = $1`,
-        [
-          gap.id,
-          exhausted ? "rejected" : "retry_wait",
-          retryDelay,
-          String(error.message || error).slice(0, 2000),
-        ]
+       [
+  gap.id,
+  exhausted ? "rejected" : "retry_wait",
+  retryDelay,
+  String(error.message || error).slice(0, 2000),
+  queueFull,
+]
       );
 
       console.warn(
