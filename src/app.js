@@ -5,6 +5,7 @@ const helmet = require("helmet");
 const { getConfig } = require("./config/env");
 const config = getConfig();
 const pool = require("./config/db");
+const fieldTrackingService = require("./services/field-tracking.service");
 const createApiRoutes = require("./routes");
 const ApiResponse = require("./utils/ApiResponse");
 const notFoundMiddleware = require("./middlewares/not-found.middleware");
@@ -82,6 +83,11 @@ app.use("/api", auditContextMiddleware, (req, res, next) => {
 });
 
 app.use(
+  "/uploads/field-tracking",
+  (_req, res) => res.sendStatus(404)
+);
+
+app.use(
   "/uploads",
   express.static(path.join(__dirname, "../uploads"))
 );
@@ -118,10 +124,14 @@ app.use(errorMiddleware);
 
 async function start() {
   await pool.query("SELECT 1");
+  const stopExpiryCleanup = await fieldTrackingService.startSessionExpiryJob();
+  const stopHeartbeatMonitor = fieldTrackingService.startTrackingHeartbeatJob();
   const server = app.listen(config.port, () => {
   });
 
   const shutdown = () => {
+    stopExpiryCleanup();
+    stopHeartbeatMonitor();
     server.close(async () => {
       await pool.end();
       process.exitCode = 0;

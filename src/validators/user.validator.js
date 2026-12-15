@@ -11,6 +11,7 @@ const updateUserSchema = z.object({
   fullName: z.string().trim().min(2).max(150).optional(),
   email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()).optional(),
   status: z.enum(["active", "inactive"]).optional(),
+  employeeId: z.number().int().positive().nullable().optional(),
 }).strict();
 
 const updateUserStatusSchema = z.object({

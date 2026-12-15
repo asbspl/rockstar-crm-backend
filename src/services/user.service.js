@@ -63,6 +63,7 @@ function createUserService(config) {
       const users = await userModel.listUsers();
       return users.map((user) => ({
         id: user.id,
+        employee_id: user.employee_id,
         email: user.email,
         full_name: user.full_name,
         status: user.status,
@@ -393,6 +394,7 @@ async assignUserRoles(
       }
       return {
         id: profile.id,
+        employee_id: profile.employee_id,
         email: profile.email,
         full_name: profile.full_name,
         status: profile.status,
@@ -402,6 +404,10 @@ async assignUserRoles(
         created_at: profile.created_at,
         updated_at: profile.updated_at,
       };
+    },
+
+    async listEmployeeOptions() {
+      return userModel.getEmployeeOptions();
     },
 
     async createUser(payload) {
@@ -437,9 +443,36 @@ async assignUserRoles(
       if (payload.fullName) allowedChanges.full_name = String(payload.fullName).trim();
       if (payload.status) allowedChanges.status = payload.status;
       if (payload.accountStatus) allowedChanges.account_status = payload.accountStatus;
+      if (Object.prototype.hasOwnProperty.call(payload, "employeeId")) {
+        if (payload.employeeId !== null) {
+          const employeeId = Number(payload.employeeId);
+          if (!Number.isSafeInteger(employeeId) || employeeId <= 0) {
+            throw new ApiError(400, "Employee ID must be a valid positive integer or null.");
+          }
+          const employee = await pool.query(
+            `SELECT id
+             FROM public.employees
+             WHERE id = $1`,
+            [employeeId],
+          );
+          if (!employee.rows[0]) {
+            throw new ApiError(400, "The selected employee does not exist.");
+          }
+          allowedChanges.employee_id = employeeId;
+        } else {
+          allowedChanges.employee_id = null;
+        }
+      }
 
       if (Object.keys(allowedChanges).length) {
-        await userModel.updateUser(userId, allowedChanges);
+        try {
+          await userModel.updateUser(userId, allowedChanges);
+        } catch (error) {
+          if (error.code === "23505" && error.constraint === "users_employee_id_unique") {
+            throw new ApiError(409, "This employee is already linked to another user account.");
+          }
+          throw error;
+        }
       }
 
       return this.getUser(userId);

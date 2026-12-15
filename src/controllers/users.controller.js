@@ -11,6 +11,15 @@ function createUsersController(userService) {
       }
     },
 
+    async listEmployeeOptions(_req, res, next) {
+      try {
+        const data = await userService.listEmployeeOptions();
+        res.status(200).json(new ApiResponse("Employee options retrieved successfully", data));
+      } catch (error) {
+        next(error);
+      }
+    },
+
     async listApplications(req, res, next) {
       try {
         const data = await userService.listApplications({

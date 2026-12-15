@@ -173,9 +173,9 @@ async function deleteCustomer(id) {
 }
 
 module.exports = {
-    listCustomers,
-    getCustomerById,
-    createCustomer,
-    updateCustomer,
-    deleteCustomer,
+listCustomers,
+getCustomerById,
+createCustomer,
+updateCustomer,
+deleteCustomer
 };

@@ -29,6 +29,7 @@ function createUserRoutes(config) {
   const authenticate = createAuthMiddleware(config);
 
   router.get("/", authenticate, authorizePermission("users.read"), controller.listUsers);
+  router.get("/employee-options", authenticate, authorizePermission("users.update"), controller.listEmployeeOptions);
   router.post("/", authenticate, authorizePermission("users.create"), validate(createUserSchema), controller.createUser);
   router.get("/applications", authenticate, authorizeAnyPermission(["users.read", "users.approve", "kyc.read"]), controller.listApplications);
   router.get("/applications/:id", authenticate, authorizeAnyPermission(["users.read", "users.approve", "kyc.read"]), controller.getApplication);

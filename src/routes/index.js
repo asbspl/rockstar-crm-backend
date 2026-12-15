@@ -18,6 +18,7 @@ const rateMatricesRoutes = require("./rate-matrices.routes");
 const quotationRoutes = require("./quotations.routes");
 const orderRoutes = require("./order.routes");
 const createActivityRoutes = require("./activity.routes");
+const fieldTrackingRoutes = require("./field-tracking.routes");
 
 
 function createApiRoutes(config) {
@@ -62,6 +63,7 @@ router.use("/quotations", quotationRoutes);
 router.use("/orders", orderRoutes);
 
 router.use("/activity", createActivityRoutes(config));
+router.use("/field-tracking", fieldTrackingRoutes);
 
   return router;
 }

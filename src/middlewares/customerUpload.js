@@ -15,8 +15,7 @@ fs.mkdirSync(uploadDir, { recursive: true });
 const fieldNames = {
     visiting_card_front: "visiting-card-front",
     visiting_card_back: "visiting-card-back",
-    shop_front: "shop-front",
-    shop_back: "shop-back",
+    form_photo: "form-photo",
 };
 
 const storage = multer.diskStorage({
@@ -42,8 +41,8 @@ const storage = multer.diskStorage({
 const uploadCustomerDocuments = multer({
     storage,
     limits: {
-        fileSize: 5 * 1024 * 1024,
-        files: 4,
+        fileSize: 50 * 1024 * 1024,
+        files: 3,
     },
     fileFilter: (_req, file, cb) => {
         const allowedTypes = [
@@ -66,8 +65,7 @@ const uploadCustomerDocuments = multer({
 }).fields([
     { name: "visiting_card_front", maxCount: 1 },
     { name: "visiting_card_back", maxCount: 1 },
-    { name: "shop_front", maxCount: 1 },
-    { name: "shop_back", maxCount: 1 },
+    { name: "form_photo", maxCount: 1 },
 ]);
 
 module.exports = uploadCustomerDocuments;
