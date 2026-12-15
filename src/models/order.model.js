@@ -538,6 +538,7 @@ async function getOrders({
     search = "",
     status = "All",
     dispatch = "All",
+    activityDate = "",
 }) {
     const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
     const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 10));
@@ -567,6 +568,17 @@ async function getOrders({
     if (dispatch && dispatch !== "All") {
         params.push(dispatch);
         where.push(`o.dispatch_status = $${params.length}`);
+    }
+        if (activityDate) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(activityDate))) {
+            throw createError("Invalid activity date.");
+        }
+
+        params.push(activityDate);
+
+where.push(
+    `(GREATEST(o.created_at, o.updated_at) AT TIME ZONE 'Asia/Kolkata')::date = $${params.length}::date`
+);
     }
 
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";

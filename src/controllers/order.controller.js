@@ -38,6 +38,7 @@ async function getOrders(req, res) {
             search: req.query.search,
             status: req.query.status,
             dispatch: req.query.dispatch,
+activityDate: req.query.activityDate,
         });
         return res.json({ success: true, data: result.data, pagination: result.pagination });
     } catch (error) {
