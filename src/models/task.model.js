@@ -1,0 +1,1785 @@
+
+const pool = require("../config/db");
+
+// ============================================================
+// TASK MODEL
+// Rockstar CRM - Task Management
+// ============================================================
+
+const TaskModel = {
+
+    // ========================================================
+    // DATABASE TRANSACTION HELPER
+    // ========================================================
+
+    async transaction(callback) {
+        const client = await pool.connect();
+
+        try {
+            await client.query("BEGIN");
+
+            const result = await callback(client);
+
+            await client.query("COMMIT");
+
+            return result;
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+    },
+
+    // ========================================================
+    // 1. CREATE TASK
+    // ========================================================
+
+    async createTask(data, userId) {
+        return this.transaction(async (client) => {
+            const {
+                title,
+                description,
+                priority = "Medium",
+                status = "To Do",
+                visibility = "team",
+                list_id = null,
+                start_date = null,
+                due_date = null,
+                related_type = null,
+                related_id = null,
+                require_subtasks_completion = false,
+                require_completion_remarks = false,
+                assignee_ids = [],
+                subtasks = [],
+                recurring_rule_id = null,
+            } = data;
+
+            const taskResult = await client.query(
+                `
+                INSERT INTO public.tasks (
+                    title,
+                    description,
+                    priority,
+                    status,
+                    visibility,
+                    created_by,
+                    list_id,
+                    start_date,
+                    due_date,
+                    related_type,
+                    related_id,
+                    require_subtasks_completion,
+                    require_completion_remarks,
+                    recurring_rule_id
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10, $11, $12, $13, $14
+                )
+                RETURNING *
+                `,
+                [
+                    title,
+                    description || null,
+                    priority,
+                    status,
+                    visibility,
+                    userId,
+                    list_id,
+                    start_date,
+                    due_date,
+                    related_type,
+                    related_id,
+                    require_subtasks_completion,
+                    require_completion_remarks,
+                    recurring_rule_id,
+                ]
+            );
+
+            const task = taskResult.rows[0];
+
+            // Assign employees
+            for (const employeeId of [...new Set(assignee_ids)]) {
+                await client.query(
+                    `
+                    INSERT INTO public.task_assignees (
+                        task_id,
+                        employee_id,
+                        assigned_by
+                    )
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (task_id, employee_id)
+                    DO UPDATE SET
+                        is_active = TRUE,
+                        assigned_by = EXCLUDED.assigned_by,
+                        assigned_at = NOW()
+                    `,
+                    [task.id, employeeId, userId]
+                );
+            }
+
+            // Create subtasks
+            for (let index = 0; index < subtasks.length; index++) {
+                const subtask = subtasks[index];
+
+                await client.query(
+                    `
+                    INSERT INTO public.task_subtasks (
+                        task_id,
+                        title,
+                        description,
+                        sort_order,
+                        is_required,
+                        created_by
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    `,
+                    [
+                        task.id,
+                        subtask.title,
+                        subtask.description || null,
+                        index,
+                        subtask.is_required !== false,
+                        userId,
+                    ]
+                );
+            }
+
+            // Activity history
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, $3, $4)
+                `,
+                [
+                    task.id,
+                    userId,
+                    "created",
+                    "Task created",
+                ]
+            );
+
+            return task;
+        });
+    },
+
+    // ========================================================
+    // 2. GET TASK BY ID
+    // ========================================================
+
+    async getTaskById(taskId) {
+        const result = await pool.query(
+            `
+            SELECT
+                t.*,
+
+creator.id AS creator_user_id,
+creator.full_name AS creator_name,
+
+                COALESCE(
+                    (
+                        SELECT JSON_AGG(
+                            JSON_BUILD_OBJECT(
+                                'id', ta.id,
+                                'employee_id', ta.employee_id,
+                                'assigned_by', ta.assigned_by,
+                                'assigned_at', ta.assigned_at,
+                                'is_active', ta.is_active
+                            )
+                        )
+                        FROM public.task_assignees ta
+                        WHERE ta.task_id = t.id
+                          AND ta.is_active = TRUE
+                    ),
+                    '[]'::JSON
+                ) AS assignees,
+
+                COALESCE(
+                    (
+                        SELECT JSON_AGG(
+                            JSON_BUILD_OBJECT(
+                                'id', ts.id,
+                                'title', ts.title,
+                                'description', ts.description,
+                                'sort_order', ts.sort_order,
+                                'is_completed', ts.is_completed,
+                                'is_required', ts.is_required,
+                                'completed_by', ts.completed_by,
+                                'completed_at', ts.completed_at
+                            )
+                            ORDER BY ts.sort_order
+                        )
+                        FROM public.task_subtasks ts
+                        WHERE ts.task_id = t.id
+                    ),
+                    '[]'::JSON
+                ) AS subtasks
+
+            FROM public.tasks t
+
+            LEFT JOIN public.users creator
+                ON creator.id = t.created_by
+
+            WHERE t.id = $1
+              AND t.is_deleted = FALSE
+
+            LIMIT 1
+            `,
+            [taskId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 3. GET TASK LIST
+    // ========================================================
+
+
+    async getTasks(filters = {}) {
+        const {
+            userId,
+            employeeId,
+            status,
+            priority,
+            visibility,
+            listId,
+            relatedType,
+            relatedId,
+            search,
+            startDate,
+            endDate,
+            overdue,
+            limit = 50,
+            offset = 0,
+        } = filters;
+
+        const conditions = ["t.is_deleted = FALSE"];
+        const values = [];
+
+        // Supports multiple SQL placeholders safely.
+        const addCondition = (condition, ...params) => {
+            let index = 0;
+
+            const sqlCondition = condition.replace(/\?/g, () => {
+                if (index >= params.length) {
+                    throw new Error("SQL parameter mismatch in task filter.");
+                }
+
+                values.push(params[index++]);
+                return `$${values.length}`;
+            });
+
+            if (index !== params.length) {
+                throw new Error("SQL parameter mismatch in task filter.");
+            }
+
+            conditions.push(sqlCondition);
+        };
+
+        // My Tasks: tasks created by user OR assigned to employee.
+        if (userId && employeeId) {
+            addCondition(
+                `
+            (
+                t.created_by = ?
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.task_assignees ta
+                    WHERE ta.task_id = t.id
+                      AND ta.employee_id = ?
+                      AND ta.is_active = TRUE
+                )
+            )
+            `,
+                userId,
+                employeeId
+            );
+        } else if (userId) {
+            addCondition("t.created_by = ?", userId);
+        } else if (employeeId) {
+            addCondition(
+                `
+            EXISTS (
+                SELECT 1
+                FROM public.task_assignees ta
+                WHERE ta.task_id = t.id
+                  AND ta.employee_id = ?
+                  AND ta.is_active = TRUE
+            )
+            `,
+                employeeId
+            );
+        }
+
+        if (status) {
+            addCondition("t.status = ?", status);
+        }
+
+        if (priority) {
+            addCondition("t.priority = ?", priority);
+        }
+
+        if (visibility) {
+            addCondition("t.visibility = ?", visibility);
+        }
+
+        if (listId) {
+            addCondition("t.list_id = ?", listId);
+        }
+
+        if (relatedType) {
+            addCondition("t.related_type = ?", relatedType);
+        }
+
+        if (relatedId) {
+            addCondition("t.related_id = ?", relatedId);
+        }
+
+        if (search) {
+            addCondition(
+                "(t.title ILIKE ? OR t.description ILIKE ?)",
+                `%${search}%`,
+                `%${search}%`
+            );
+        }
+
+        if (startDate) {
+            addCondition("t.due_date >= ?", startDate);
+        }
+
+        if (endDate) {
+            addCondition("t.due_date <= ?", endDate);
+        }
+
+        if (overdue === true || overdue === "true") {
+            conditions.push(`
+            (
+                t.due_date < NOW()
+                AND t.status NOT IN ('Completed', 'Cancelled')
+            )
+        `);
+        }
+
+        values.push(
+            Math.min(Math.max(Number(limit) || 50, 1), 200)
+        );
+        const limitParam = `$${values.length}`;
+
+        values.push(Math.max(Number(offset) || 0, 0));
+        const offsetParam = `$${values.length}`;
+
+        const query = `
+        SELECT
+            t.*,
+
+            COALESCE(
+                (
+                    SELECT JSON_AGG(
+                        JSON_BUILD_OBJECT(
+                            'employee_id', ta.employee_id,
+                            'is_active', ta.is_active
+                        )
+                    )
+                    FROM public.task_assignees ta
+                    WHERE ta.task_id = t.id
+                      AND ta.is_active = TRUE
+                ),
+                '[]'::JSON
+            ) AS assignees,
+
+            (
+                SELECT COUNT(*)::INTEGER
+                FROM public.task_subtasks ts
+                WHERE ts.task_id = t.id
+            ) AS total_subtasks,
+
+            (
+                SELECT COUNT(*)::INTEGER
+                FROM public.task_subtasks ts
+                WHERE ts.task_id = t.id
+                  AND ts.is_completed = TRUE
+            ) AS completed_subtasks
+
+        FROM public.tasks t
+
+        WHERE ${conditions.join(" AND ")}
+
+        ORDER BY
+            CASE t.priority
+                WHEN 'Urgent' THEN 1
+                WHEN 'High' THEN 2
+                WHEN 'Medium' THEN 3
+                WHEN 'Low' THEN 4
+            END,
+            t.due_date ASC NULLS LAST,
+            t.created_at DESC
+
+        LIMIT ${limitParam}
+        OFFSET ${offsetParam}
+    `;
+
+        const result = await pool.query(query, values);
+
+        return result.rows;
+    },
+
+
+    // ========================================================
+    // 4. UPDATE TASK
+    // ========================================================
+
+    async updateTask(taskId, data, userId) {
+        const allowedFields = [
+            "title",
+            "description",
+            "priority",
+            "status",
+            "visibility",
+            "list_id",
+            "start_date",
+            "due_date",
+            "related_type",
+            "related_id",
+            "require_subtasks_completion",
+            "require_completion_remarks",
+            "completion_remarks",
+            "review_status",
+            "reviewed_by",
+            "reviewed_at",
+            "review_remarks",
+        ];
+
+        return this.transaction(async (client) => {
+            const existing = await client.query(
+                `
+                SELECT *
+                FROM public.tasks
+                WHERE id = $1
+                  AND is_deleted = FALSE
+                FOR UPDATE
+                `,
+                [taskId]
+            );
+
+            if (!existing.rows.length) {
+                return null;
+            }
+
+            const oldTask = existing.rows[0];
+
+            const fields = [];
+            const values = [];
+
+            for (const field of allowedFields) {
+                if (Object.prototype.hasOwnProperty.call(data, field)) {
+                    values.push(data[field]);
+
+                    fields.push(
+                        `${field} = $${values.length}`
+                    );
+                }
+            }
+
+            if (!fields.length) {
+                return oldTask;
+            }
+
+            // Completion timestamp
+            if (data.status === "Completed") {
+                values.push(new Date());
+
+                fields.push(
+                    `completed_at = $${values.length}`
+                );
+            } else if (data.status && data.status !== "Completed") {
+                fields.push("completed_at = NULL");
+            }
+
+            values.push(taskId);
+
+            const updated = await client.query(
+                `
+                UPDATE public.tasks
+                SET ${fields.join(", ")}
+                WHERE id = $${values.length}
+                RETURNING *
+                `,
+                values
+            );
+
+            const newTask = updated.rows[0];
+
+            // Record changed fields
+            for (const field of allowedFields) {
+                if (
+                    Object.prototype.hasOwnProperty.call(data, field)
+                    && oldTask[field] !== data[field]
+                ) {
+                    await client.query(
+                        `
+                        INSERT INTO public.task_activity_logs (
+                            task_id,
+                            user_id,
+                            action,
+                            field_name,
+                            old_value,
+                            new_value
+                        )
+                        VALUES ($1, $2, 'updated', $3, $4, $5)
+                        `,
+                        [
+                            taskId,
+                            userId,
+                            field,
+                            oldTask[field] == null
+                                ? null
+                                : String(oldTask[field]),
+                            data[field] == null
+                                ? null
+                                : String(data[field]),
+                        ]
+                    );
+                }
+            }
+
+            return newTask;
+        });
+    },
+
+    // ========================================================
+    // 5. DELETE TASK - SOFT DELETE
+    // ========================================================
+
+    async deleteTask(taskId, userId) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                UPDATE public.tasks
+                SET
+                    is_deleted = TRUE,
+                    deleted_at = NOW()
+                WHERE id = $1
+                  AND is_deleted = FALSE
+                RETURNING *
+                `,
+                [taskId]
+            );
+
+            if (!result.rows.length) {
+                return null;
+            }
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'deleted', 'Task deleted')
+                `,
+                [taskId, userId]
+            );
+
+            return result.rows[0];
+        });
+    },
+
+    // ========================================================
+    // 6. ASSIGN EMPLOYEES
+    // ========================================================
+
+    async assignEmployees(taskId, employeeIds, userId) {
+        return this.transaction(async (client) => {
+            const task = await client.query(
+                `
+                SELECT id
+                FROM public.tasks
+                WHERE id = $1
+                  AND is_deleted = FALSE
+                FOR UPDATE
+                `,
+                [taskId]
+            );
+
+            if (!task.rows.length) {
+                return null;
+            }
+
+            const uniqueIds = [...new Set(employeeIds)];
+
+            for (const employeeId of uniqueIds) {
+                const assignment = await client.query(
+                    `
+                    INSERT INTO public.task_assignees (
+                        task_id,
+                        employee_id,
+                        assigned_by
+                    )
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (task_id, employee_id)
+                    DO UPDATE SET
+                        is_active = TRUE,
+                        assigned_by = EXCLUDED.assigned_by,
+                        assigned_at = NOW()
+                    RETURNING *
+                    `,
+                    [taskId, employeeId, userId]
+                );
+
+                await client.query(
+                    `
+                    INSERT INTO public.task_notifications (
+                        user_id,
+                        task_id,
+                        notification_type,
+                        title,
+                        message
+                    )
+                    VALUES (
+                        $1,
+                        $2,
+                        'task_assigned',
+                        'New task assigned',
+                        'A task has been assigned to you.'
+                    )
+                    `,
+                    [
+                        employeeId,
+                        taskId,
+                    ]
+                );
+            }
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'assigned', 'Employees assigned to task')
+                `,
+                [taskId, userId]
+            );
+
+            const result = await client.query(
+                `
+                SELECT *
+                FROM public.task_assignees
+                WHERE task_id = $1
+                  AND is_active = TRUE
+                `,
+                [taskId]
+            );
+
+            return result.rows;
+        });
+    },
+
+    // ========================================================
+    // 7. REMOVE EMPLOYEE ASSIGNMENT
+    // ========================================================
+
+    async removeAssignee(taskId, employeeId, userId) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                UPDATE public.task_assignees
+                SET is_active = FALSE
+                WHERE task_id = $1
+                  AND employee_id = $2
+                  AND is_active = TRUE
+                RETURNING *
+                `,
+                [taskId, employeeId]
+            );
+
+            if (!result.rows.length) {
+                return null;
+            }
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'reassigned', 'Employee removed from task')
+                `,
+                [taskId, userId]
+            );
+
+            return result.rows[0];
+        });
+    },
+
+    // ========================================================
+    // 8. GET TASK ASSIGNEES
+    // ========================================================
+
+    async getAssignees(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_assignees
+            WHERE task_id = $1
+              AND is_active = TRUE
+            ORDER BY assigned_at ASC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 9. CREATE SUBTASK
+    // ========================================================
+
+    async createSubtask(taskId, data, userId) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_subtasks (
+                task_id,
+                title,
+                description,
+                sort_order,
+                is_required,
+                created_by
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING *
+            `,
+            [
+                taskId,
+                data.title,
+                data.description || null,
+                data.sort_order || 0,
+                data.is_required !== false,
+                userId,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 10. GET SUBTASKS
+    // ========================================================
+
+    async getSubtasks(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_subtasks
+            WHERE task_id = $1
+            ORDER BY sort_order ASC, id ASC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 11. UPDATE SUBTASK
+    // ========================================================
+
+    async updateSubtask(subtaskId, data, userId) {
+        const allowedFields = [
+            "title",
+            "description",
+            "sort_order",
+            "is_required",
+        ];
+
+        const fields = [];
+        const values = [];
+
+        for (const field of allowedFields) {
+            if (Object.prototype.hasOwnProperty.call(data, field)) {
+                values.push(data[field]);
+                fields.push(`${field} = $${values.length}`);
+            }
+        }
+
+        if (!fields.length) {
+            return null;
+        }
+
+        values.push(subtaskId);
+
+        const result = await pool.query(
+            `
+            UPDATE public.task_subtasks
+            SET ${fields.join(", ")}
+            WHERE id = $${values.length}
+            RETURNING *
+            `,
+            values
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 12. COMPLETE / UNCOMPLETE SUBTASK
+    // ========================================================
+
+    async toggleSubtask(subtaskId, isCompleted, userId) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                UPDATE public.task_subtasks
+                SET
+                    is_completed = $1,
+                    completed_by = CASE
+                        WHEN $1 = TRUE THEN $2
+                        ELSE NULL
+                    END,
+                    completed_at = CASE
+                        WHEN $1 = TRUE THEN NOW()
+                        ELSE NULL
+                    END
+                WHERE id = $3
+                RETURNING *
+                `,
+                [isCompleted, userId, subtaskId]
+            );
+
+            if (!result.rows.length) {
+                return null;
+            }
+
+            const subtask = result.rows[0];
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'subtask_updated', $3)
+                `,
+                [
+                    subtask.task_id,
+                    userId,
+                    isCompleted
+                        ? "Subtask completed"
+                        : "Subtask reopened",
+                ]
+            );
+
+            return subtask;
+        });
+    },
+
+    // ========================================================
+    // 13. DELETE SUBTASK
+    // ========================================================
+
+    async deleteSubtask(subtaskId) {
+        const result = await pool.query(
+            `
+            DELETE FROM public.task_subtasks
+            WHERE id = $1
+            RETURNING *
+            `,
+            [subtaskId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 14. TASK LISTS
+    // ========================================================
+
+    async createList(data, userId) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_lists (
+                name,
+                description,
+                visibility,
+                owner_user_id,
+                created_by
+            )
+            VALUES ($1, $2, $3, $4, $4)
+            RETURNING *
+            `,
+            [
+                data.name,
+                data.description || null,
+                data.visibility || "private",
+                userId,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    async getLists(userId) {
+        const result = await pool.query(
+            `
+            SELECT DISTINCT tl.*
+            FROM public.task_lists tl
+
+            LEFT JOIN public.task_list_members tlm
+                ON tlm.list_id = tl.id
+
+            WHERE tl.is_deleted = FALSE
+              AND (
+                  tl.owner_user_id = $1
+                  OR (
+                      tl.visibility = 'team'
+                      AND tlm.user_id = $1
+                  )
+              )
+
+            ORDER BY tl.created_at DESC
+            `,
+            [userId]
+        );
+
+        return result.rows;
+    },
+
+    async updateList(listId, data, userId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_lists
+            SET
+                name = COALESCE($1, name),
+                description = COALESCE($2, description),
+                visibility = COALESCE($3, visibility),
+                updated_by = $4
+            WHERE id = $5
+              AND owner_user_id = $4
+              AND is_deleted = FALSE
+            RETURNING *
+            `,
+            [
+                data.name ?? null,
+                data.description ?? null,
+                data.visibility ?? null,
+                userId,
+                listId,
+            ]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    async deleteList(listId, userId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_lists
+            SET
+                is_deleted = TRUE,
+                updated_by = $1
+            WHERE id = $2
+              AND owner_user_id = $1
+              AND is_deleted = FALSE
+            RETURNING *
+            `,
+            [userId, listId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 15. ADD LIST MEMBER
+    // ========================================================
+
+    async addListMember(listId, userId, addedBy, accessLevel = "view") {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_list_members (
+                list_id,
+                user_id,
+                added_by,
+                access_level
+            )
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (list_id, user_id)
+            DO UPDATE SET access_level = EXCLUDED.access_level
+            RETURNING *
+            `,
+            [listId, userId, addedBy, accessLevel]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 16. ADD COMMENT
+    // ========================================================
+
+    async addComment(taskId, userId, comment) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                INSERT INTO public.task_comments (
+                    task_id,
+                    user_id,
+                    comment
+                )
+                VALUES ($1, $2, $3)
+                RETURNING *
+                `,
+                [taskId, userId, comment]
+            );
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'comment_added', 'New comment added')
+                `,
+                [taskId, userId]
+            );
+
+            return result.rows[0];
+        });
+    },
+
+    // ========================================================
+    // 17. GET COMMENTS
+    // ========================================================
+
+    async getComments(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_comments
+            WHERE task_id = $1
+              AND is_deleted = FALSE
+            ORDER BY created_at ASC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 18. UPDATE COMMENT
+    // ========================================================
+
+    async updateComment(commentId, userId, comment) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_comments
+            SET
+                comment = $1,
+                is_edited = TRUE,
+                edited_at = NOW()
+            WHERE id = $2
+              AND user_id = $3
+              AND is_deleted = FALSE
+            RETURNING *
+            `,
+            [comment, commentId, userId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 19. DELETE COMMENT - SOFT DELETE
+    // ========================================================
+
+    async deleteComment(commentId, userId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_comments
+            SET is_deleted = TRUE
+            WHERE id = $1
+              AND user_id = $2
+              AND is_deleted = FALSE
+            RETURNING *
+            `,
+            [commentId, userId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 20. ADD ATTACHMENT
+    // ========================================================
+
+    async addAttachment(data) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_attachments (
+                task_id,
+                comment_id,
+                uploaded_by,
+                original_file_name,
+                stored_file_name,
+                file_path,
+                mime_type,
+                file_size
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING *
+            `,
+            [
+                data.task_id,
+                data.comment_id || null,
+                data.uploaded_by,
+                data.original_file_name,
+                data.stored_file_name,
+                data.file_path,
+                data.mime_type || null,
+                data.file_size || 0,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 21. GET ATTACHMENTS
+    // ========================================================
+
+    async getAttachments(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_attachments
+            WHERE task_id = $1
+            ORDER BY created_at DESC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 22. DELETE ATTACHMENT
+    // ========================================================
+
+    async deleteAttachment(attachmentId) {
+        const result = await pool.query(
+            `
+            DELETE FROM public.task_attachments
+            WHERE id = $1
+            RETURNING *
+            `,
+            [attachmentId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 23. CREATE NOTIFICATION
+    // ========================================================
+
+    async createNotification(data) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_notifications (
+                user_id,
+                task_id,
+                notification_type,
+                title,
+                message
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING *
+            `,
+            [
+                data.user_id,
+                data.task_id || null,
+                data.notification_type,
+                data.title,
+                data.message || null,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 24. GET USER NOTIFICATIONS
+    // ========================================================
+
+    async getNotifications(userId, unreadOnly = false) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_notifications
+            WHERE user_id = $1
+              AND ($2::BOOLEAN = FALSE OR is_read = FALSE)
+            ORDER BY created_at DESC
+            LIMIT 100
+            `,
+            [userId, unreadOnly]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 25. MARK NOTIFICATION READ
+    // ========================================================
+
+    async markNotificationRead(notificationId, userId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_notifications
+            SET
+                is_read = TRUE,
+                read_at = NOW()
+            WHERE id = $1
+              AND user_id = $2
+            RETURNING *
+            `,
+            [notificationId, userId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 26. MARK ALL NOTIFICATIONS READ
+    // ========================================================
+
+    async markAllNotificationsRead(userId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_notifications
+            SET
+                is_read = TRUE,
+                read_at = NOW()
+            WHERE user_id = $1
+              AND is_read = FALSE
+            RETURNING id
+            `,
+            [userId]
+        );
+
+        return result.rowCount;
+    },
+
+    // ========================================================
+    // 27. CREATE REMINDER
+    // ========================================================
+
+    async createReminder(data) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_reminders (
+                task_id,
+                user_id,
+                reminder_type,
+                scheduled_at
+            )
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (task_id, user_id, reminder_type)
+            DO UPDATE SET
+                scheduled_at = EXCLUDED.scheduled_at,
+                is_sent = FALSE,
+                sent_at = NULL
+            RETURNING *
+            `,
+            [
+                data.task_id,
+                data.user_id,
+                data.reminder_type,
+                data.scheduled_at,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 28. GET PENDING REMINDERS
+    // ========================================================
+
+    async getPendingReminders() {
+        const result = await pool.query(
+            `
+            SELECT
+                tr.*,
+                t.title,
+                t.status,
+                t.due_date
+
+            FROM public.task_reminders tr
+
+            INNER JOIN public.tasks t
+                ON t.id = tr.task_id
+
+            WHERE tr.is_sent = FALSE
+              AND tr.scheduled_at <= NOW()
+              AND t.is_deleted = FALSE
+              AND t.status NOT IN ('Completed', 'Cancelled')
+
+            ORDER BY tr.scheduled_at ASC
+            LIMIT 200
+            `
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 29. MARK REMINDER SENT
+    // ========================================================
+
+    async markReminderSent(reminderId) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_reminders
+            SET
+                is_sent = TRUE,
+                sent_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            `,
+            [reminderId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 30. TASK ACTIVITY HISTORY
+    // ========================================================
+
+    async getActivity(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_activity_logs
+            WHERE task_id = $1
+            ORDER BY created_at DESC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 31. CREATE TASK REVIEW
+    // ========================================================
+
+    async createReview(data) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                INSERT INTO public.task_reviews (
+                    task_id,
+                    submitted_by,
+                    status,
+                    submission_remarks
+                )
+                VALUES ($1, $2, 'pending', $3)
+                RETURNING *
+                `,
+                [
+                    data.task_id,
+                    data.submitted_by,
+                    data.submission_remarks || null,
+                ]
+            );
+
+            await client.query(
+                `
+                UPDATE public.tasks
+                SET review_status = 'pending'
+                WHERE id = $1
+                `,
+                [data.task_id]
+            );
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'review_requested', 'Task submitted for review')
+                `,
+                [data.task_id, data.submitted_by]
+            );
+
+            return result.rows[0];
+        });
+    },
+
+    // ========================================================
+    // 32. REVIEW TASK
+    // ========================================================
+
+    async reviewTask(data) {
+        return this.transaction(async (client) => {
+            const result = await client.query(
+                `
+                UPDATE public.task_reviews
+                SET
+                    status = $1,
+                    reviewed_by = $2,
+                    review_remarks = $3,
+                    reviewed_at = NOW()
+                WHERE id = $4
+                  AND status = 'pending'
+                RETURNING *
+                `,
+                [
+                    data.status,
+                    data.reviewed_by,
+                    data.review_remarks || null,
+                    data.review_id,
+                ]
+            );
+
+            if (!result.rows.length) {
+                return null;
+            }
+
+            const review = result.rows[0];
+
+            await client.query(
+                `
+                UPDATE public.tasks
+                SET
+                    review_status = $1,
+                    reviewed_by = $2,
+                    reviewed_at = NOW(),
+                    review_remarks = $3,
+                    status = CASE
+                        WHEN $1 = 'approved' THEN 'Completed'
+                        WHEN $1 = 'sent_back' THEN 'In Progress'
+                        ELSE status
+                    END
+                WHERE id = $4
+                `,
+                [
+                    data.status,
+                    data.reviewed_by,
+                    data.review_remarks || null,
+                    review.task_id,
+                ]
+            );
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, $3, $4)
+                `,
+                [
+                    review.task_id,
+                    data.reviewed_by,
+                    data.status === "approved"
+                        ? "review_approved"
+                        : "task_sent_back",
+                    data.review_remarks || "Task review updated",
+                ]
+            );
+
+            return review;
+        });
+    },
+
+    // ========================================================
+    // 33. GET TASK REVIEWS
+    // ========================================================
+
+    async getReviews(taskId) {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_reviews
+            WHERE task_id = $1
+            ORDER BY submitted_at DESC
+            `,
+            [taskId]
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 34. CREATE RECURRING RULE
+    // ========================================================
+
+    async createRecurringRule(data, userId) {
+        const result = await pool.query(
+            `
+            INSERT INTO public.task_recurring_rules (
+                frequency,
+                interval_value,
+                start_date,
+                end_date,
+                weekdays,
+                day_of_month,
+                next_run_at,
+                created_by
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING *
+            `,
+            [
+                data.frequency,
+                data.interval_value || 1,
+                data.start_date,
+                data.end_date || null,
+                data.weekdays || null,
+                data.day_of_month || null,
+                data.next_run_at || null,
+                userId,
+            ]
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 35. GET RECURRING RULES READY TO RUN
+    // ========================================================
+
+    async getRecurringRules() {
+        const result = await pool.query(
+            `
+            SELECT *
+            FROM public.task_recurring_rules
+            WHERE is_active = TRUE
+              AND next_run_at <= NOW()
+              AND (
+                  end_date IS NULL
+                  OR end_date >= CURRENT_DATE
+              )
+            ORDER BY next_run_at ASC
+            LIMIT 100
+            `
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 36. UPDATE RECURRING RULE RUN TIME
+    // ========================================================
+
+    async updateRecurringRun(ruleId, nextRunAt) {
+        const result = await pool.query(
+            `
+            UPDATE public.task_recurring_rules
+            SET
+                last_run_at = NOW(),
+                next_run_at = $1
+            WHERE id = $2
+            RETURNING *
+            `,
+            [nextRunAt, ruleId]
+        );
+
+        return result.rows[0] || null;
+    },
+
+    // ========================================================
+    // 37. DASHBOARD SUMMARY
+    // ========================================================
+
+    async getDashboardSummary(filters = {}) {
+        const values = [];
+        let where = "WHERE is_deleted = FALSE";
+
+        if (filters.userId) {
+            values.push(filters.userId);
+
+            where += `
+                AND (
+                    created_by = $1
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.task_assignees ta
+                        WHERE ta.task_id = tasks.id
+                          AND ta.employee_id = $1
+                          AND ta.is_active = TRUE
+                    )
+                )
+            `;
+        }
+
+        const result = await pool.query(
+            `
+            SELECT
+                COUNT(*)::INTEGER AS total_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'To Do'
+                )::INTEGER AS pending_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'In Progress'
+                )::INTEGER AS in_progress_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'Completed'
+                )::INTEGER AS completed_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'Cancelled'
+                )::INTEGER AS cancelled_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE status = 'On Hold'
+                )::INTEGER AS on_hold_tasks,
+
+                COUNT(*) FILTER (
+                    WHERE due_date < NOW()
+                      AND status NOT IN ('Completed', 'Cancelled')
+                )::INTEGER AS overdue_tasks
+
+            FROM public.tasks
+            ${where}
+            `,
+            values
+        );
+
+        return result.rows[0];
+    },
+
+    // ========================================================
+    // 38. EMPLOYEE-WISE TASK REPORT
+    // ========================================================
+
+    async getEmployeeTaskReport() {
+        const result = await pool.query(
+            `
+            SELECT
+                ta.employee_id,
+
+                COUNT(DISTINCT t.id)::INTEGER AS total_tasks,
+
+                COUNT(DISTINCT t.id) FILTER (
+                    WHERE t.status = 'Completed'
+                )::INTEGER AS completed_tasks,
+
+                COUNT(DISTINCT t.id) FILTER (
+                    WHERE t.status = 'In Progress'
+                )::INTEGER AS in_progress_tasks,
+
+                COUNT(DISTINCT t.id) FILTER (
+                    WHERE t.status = 'To Do'
+                )::INTEGER AS pending_tasks,
+
+                COUNT(DISTINCT t.id) FILTER (
+                    WHERE t.due_date < NOW()
+                      AND t.status NOT IN ('Completed', 'Cancelled')
+                )::INTEGER AS overdue_tasks
+
+            FROM public.task_assignees ta
+
+            INNER JOIN public.tasks t
+                ON t.id = ta.task_id
+
+            WHERE ta.is_active = TRUE
+              AND t.is_deleted = FALSE
+
+            GROUP BY ta.employee_id
+
+            ORDER BY total_tasks DESC
+            `
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 39. PRIORITY-WISE REPORT
+    // ========================================================
+
+    async getPriorityReport() {
+        const result = await pool.query(
+            `
+            SELECT
+                priority,
+                COUNT(*)::INTEGER AS total_tasks
+            FROM public.tasks
+            WHERE is_deleted = FALSE
+            GROUP BY priority
+            ORDER BY
+                CASE priority
+                    WHEN 'Urgent' THEN 1
+                    WHEN 'High' THEN 2
+                    WHEN 'Medium' THEN 3
+                    WHEN 'Low' THEN 4
+                END
+            `
+        );
+
+        return result.rows;
+    },
+
+    // ========================================================
+    // 40. DATE-WISE CALENDAR TASKS
+    // ========================================================
+
+    async getCalendarTasks(startDate, endDate, userId) {
+        const result = await pool.query(
+            `
+            SELECT t.*
+            FROM public.tasks t
+
+            WHERE t.is_deleted = FALSE
+              AND t.due_date >= $1
+              AND t.due_date < $2
+              AND (
+                  t.created_by = $3
+                  OR EXISTS (
+                      SELECT 1
+                      FROM public.task_assignees ta
+                      WHERE ta.task_id = t.id
+                        AND ta.employee_id = $3
+                        AND ta.is_active = TRUE
+                  )
+              )
+
+            ORDER BY t.due_date ASC
+            `,
+            [startDate, endDate, userId]
+        );
+
+        return result.rows;
+    },
+
+};
+
+module.exports = TaskModel;

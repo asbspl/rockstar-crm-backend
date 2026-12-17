@@ -1,0 +1,1198 @@
+
+const TaskModel = require("../models/task.model");
+
+// ============================================================
+// TASK SERVICE
+// Rockstar CRM - Task Management
+// ============================================================
+
+const PRIORITIES = ["Low", "Medium", "High", "Urgent"];
+
+const STATUSES = [
+    "To Do",
+    "In Progress",
+    "Completed",
+    "Cancelled",
+    "On Hold",
+];
+
+const VISIBILITIES = ["team", "private"];
+
+const RELATED_TYPES = ["customer", "site", "lead"];
+
+const REVIEW_STATUSES = ["approved", "sent_back"];
+
+const REMINDER_TYPES = [
+    "1_day_before",
+    "1_hour_before",
+    "30_minutes_before",
+    "at_due_time",
+];
+
+class TaskService {
+
+    // ========================================================
+    // COMMON HELPERS
+    // ========================================================
+
+    static normalizeVisibility(value) {
+    if (value === undefined || value === null) {
+        return value;
+    }
+
+    const normalized = String(value).trim().toLowerCase();
+
+    if (!VISIBILITIES.includes(normalized)) {
+        throw new Error("Invalid task visibility.");
+    }
+
+    return normalized;
+}
+
+    static getUserId(actor) {
+        const userId = actor?.userId || actor?.user?.id;
+
+        if (!userId) {
+            throw new Error("Authenticated user not found.");
+        }
+
+        return Number(userId);
+    }
+
+    static getEmployeeId(actor) {
+        const employeeId =
+            actor?.employeeId ||
+            actor?.employee_id ||
+            actor?.user?.employee_id ||
+            actor?.user?.employeeId;
+
+        if (!employeeId) {
+            throw new Error(
+                "Employee mapping is required for this operation."
+            );
+        }
+
+        return Number(employeeId);
+    }
+
+    static getPermissions(actor) {
+        return Array.isArray(actor?.permissions)
+            ? actor.permissions
+            : [];
+    }
+
+    static getRoles(actor) {
+        return (actor?.roles || []).map((role) => {
+            return typeof role === "string"
+                ? role.toUpperCase()
+                : String(role?.name || role?.role_name || "").toUpperCase();
+        });
+    }
+
+    static hasPermission(actor, permission) {
+        return this.getPermissions(actor).includes(permission);
+    }
+
+    static isAdmin(actor) {
+        const roles = this.getRoles(actor);
+
+        return (
+            roles.includes("SUPER_ADMIN") ||
+            roles.includes("ADMIN")
+        );
+    }
+
+    static isManager(actor) {
+        const roles = this.getRoles(actor);
+
+        return (
+            this.isAdmin(actor) ||
+            roles.includes("MANAGER")
+        );
+    }
+
+    static requirePermission(actor, permission) {
+        if (
+            !this.isAdmin(actor) &&
+            !this.hasPermission(actor, permission)
+        ) {
+            throw new Error("You do not have permission to perform this action.");
+        }
+    }
+
+    static requireAnyPermission(actor, permissions) {
+        if (
+            !this.isAdmin(actor) &&
+            !permissions.some((permission) =>
+                this.hasPermission(actor, permission)
+            )
+        ) {
+            throw new Error("You do not have permission to perform this action.");
+        }
+    }
+
+    static validateId(id, fieldName = "ID") {
+        const value = Number(id);
+
+        if (!Number.isSafeInteger(value) || value <= 0) {
+            throw new Error(`Invalid ${fieldName}.`);
+        }
+
+        return value;
+    }
+
+    static validateDateRange(startDate, dueDate) {
+        if (!startDate || !dueDate) {
+            return;
+        }
+
+        const start = new Date(startDate);
+        const due = new Date(dueDate);
+
+        if (
+            Number.isNaN(start.getTime()) ||
+            Number.isNaN(due.getTime())
+        ) {
+            throw new Error("Invalid task date.");
+        }
+
+        if (due < start) {
+            throw new Error("Due date cannot be earlier than start date.");
+        }
+    }
+
+    static validateTaskData(data, isUpdate = false) {
+        if (!isUpdate || Object.prototype.hasOwnProperty.call(data, "title")) {
+            if (
+                typeof data.title !== "string" ||
+                !data.title.trim()
+            ) {
+                throw new Error("Task title is required.");
+            }
+
+            if (data.title.trim().length > 250) {
+                throw new Error("Task title cannot exceed 250 characters.");
+            }
+        }
+
+        if (
+            data.priority !== undefined &&
+            !PRIORITIES.includes(data.priority)
+        ) {
+            throw new Error("Invalid task priority.");
+        }
+
+        if (
+            data.status !== undefined &&
+            !STATUSES.includes(data.status)
+        ) {
+            throw new Error("Invalid task status.");
+        }
+
+    if (data.visibility !== undefined) {
+    data.visibility = this.normalizeVisibility(data.visibility);
+}
+
+        if (
+            data.related_type !== undefined &&
+            data.related_type !== null &&
+            !RELATED_TYPES.includes(data.related_type)
+        ) {
+            throw new Error("Invalid CRM related type.");
+        }
+
+        if (
+            data.related_id !== undefined &&
+            data.related_id !== null
+        ) {
+            this.validateId(data.related_id, "Related record ID");
+        }
+
+        if (
+            data.related_type &&
+            !data.related_id
+        ) {
+            throw new Error("Related record ID is required.");
+        }
+
+        if (
+            data.related_id &&
+            !data.related_type
+        ) {
+            throw new Error("Related record type is required.");
+        }
+
+        this.validateDateRange(
+            data.start_date,
+            data.due_date
+        );
+
+        if (
+            data.assignee_ids !== undefined &&
+            !Array.isArray(data.assignee_ids)
+        ) {
+            throw new Error("Assignee IDs must be an array.");
+        }
+
+        if (
+            data.subtasks !== undefined &&
+            !Array.isArray(data.subtasks)
+        ) {
+            throw new Error("Subtasks must be an array.");
+        }
+
+        if (Array.isArray(data.subtasks)) {
+            for (const subtask of data.subtasks) {
+                if (
+                    typeof subtask.title !== "string" ||
+                    !subtask.title.trim()
+                ) {
+                    throw new Error("Every subtask must have a title.");
+                }
+            }
+        }
+    }
+
+    // ========================================================
+    // TASK ACCESS CONTROL
+    // ========================================================
+
+    static async canViewTask(task, actor) {
+        if (!task) {
+            return false;
+        }
+
+        const userId = this.getUserId(actor);
+
+        const employeeId = Number(
+            actor?.employeeId ||
+            actor?.employee_id ||
+            actor?.user?.employee_id ||
+            actor?.user?.employeeId ||
+            0
+        );
+
+        if (this.isAdmin(actor)) {
+            return true;
+        }
+
+        // Creator can view own task.
+        if (Number(task.created_by) === userId) {
+            return true;
+        }
+
+        // Private tasks are visible only to creator and assignees.
+        if (task.visibility === "private") {
+            if (!employeeId) {
+                return false;
+            }
+
+            const assignees = await TaskModel.getAssignees(task.id);
+
+            return assignees.some(
+                (item) => Number(item.employee_id) === employeeId
+            );
+        }
+
+        // Assigned employee can view task.
+        if (employeeId) {
+            const assignees = await TaskModel.getAssignees(task.id);
+
+            if (
+                assignees.some(
+                    (item) => Number(item.employee_id) === employeeId
+                )
+            ) {
+                return true;
+            }
+        }
+
+        // Manager can view team-visible tasks.
+        return (
+            task.visibility === "team" &&
+            this.isManager(actor)
+        );
+    }
+
+    static async requireTaskAccess(taskId, actor) {
+        const id = this.validateId(taskId, "Task ID");
+
+        const task = await TaskModel.getTaskById(id);
+
+        if (!task) {
+            throw new Error("Task not found.");
+        }
+
+        const allowed = await this.canViewTask(task, actor);
+
+        if (!allowed) {
+            throw new Error("You are not authorized to access this task.");
+        }
+
+        return task;
+    }
+
+    static async requireTaskEditAccess(task, actor) {
+        const userId = this.getUserId(actor);
+
+        if (this.isAdmin(actor)) {
+            return true;
+        }
+
+        const employeeId = Number(
+            actor?.employeeId ||
+            actor?.employee_id ||
+            actor?.user?.employee_id ||
+            actor?.user?.employeeId ||
+            0
+        );
+
+        if (
+            this.hasPermission(actor, "tasks.update") &&
+            this.isManager(actor) &&
+            task.visibility === "team"
+        ) {
+            return true;
+        }
+
+        if (
+            this.hasPermission(actor, "tasks.update") &&
+            Number(task.created_by) === userId
+        ) {
+            return true;
+        }
+
+        if (employeeId) {
+            const assignees = await TaskModel.getAssignees(task.id);
+
+            const assigned = assignees.some(
+                (item) => Number(item.employee_id) === employeeId
+            );
+
+            if (
+                assigned &&
+                this.hasPermission(actor, "tasks.update_assigned")
+            ) {
+                return true;
+            }
+        }
+
+        throw new Error("You are not authorized to edit this task.");
+    }
+
+    // ========================================================
+    // 1. CREATE TASK
+    // ========================================================
+
+    static async createTask(data, actor) {
+        this.requirePermission(actor, "tasks.create");
+
+        this.validateTaskData(data);
+
+        if (Array.isArray(data.assignee_ids) && data.assignee_ids.length > 0) {
+            this.requirePermission(actor, "tasks.assign");
+        }
+
+        const userId = this.getUserId(actor);
+
+        const payload = {
+            ...data,
+            title: data.title.trim(),
+            assignee_ids: [
+                ...new Set(
+                    (data.assignee_ids || []).map((id) =>
+                        this.validateId(id, "Employee ID")
+                    )
+                ),
+            ],
+            subtasks: data.subtasks || [],
+        };
+
+        if (
+            payload.visibility === "private" &&
+            payload.assignee_ids.length > 0
+        ) {
+            // Private tasks can be shared with explicitly assigned employees.
+        }
+
+        const task = await TaskModel.createTask(payload, userId);
+
+        // Generate reminders for task assignees and creator.
+        if (task.due_date) {
+            const reminderUsers = new Set([userId]);
+
+            for (const employeeId of payload.assignee_ids) {
+                reminderUsers.add(employeeId);
+            }
+
+            await this.createTaskReminders(
+                task.id,
+                [...reminderUsers],
+                task.due_date
+            );
+        }
+
+        return task;
+    }
+
+    // ========================================================
+    // 2. GET TASK DETAILS
+    // ========================================================
+
+    static async getTaskById(taskId, actor) {
+        this.requireAnyPermission(actor, ["tasks.read", "tasks.team.read"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        const [
+            assignees,
+            subtasks,
+            comments,
+            attachments,
+            activity,
+            reviews,
+        ] = await Promise.all([
+            TaskModel.getAssignees(task.id),
+            TaskModel.getSubtasks(task.id),
+            TaskModel.getComments(task.id),
+            TaskModel.getAttachments(task.id),
+            TaskModel.getActivity(task.id),
+            TaskModel.getReviews(task.id),
+        ]);
+
+        return {
+            ...task,
+            assignees,
+            subtasks,
+            comments,
+            attachments,
+            activity,
+            reviews,
+        };
+    }
+
+    // ========================================================
+    // 3. MY TASKS
+    // ========================================================
+
+    static async getMyTasks(filters, actor) {
+        this.requirePermission(actor, "tasks.read");
+
+        const userId = this.getUserId(actor);
+        const employeeId = this.getEmployeeId(actor);
+
+        return TaskModel.getTasks({
+            ...filters,
+            userId,
+            employeeId,
+        });
+    }
+
+    // ========================================================
+    // 4. TEAM TASKS
+    // ========================================================
+
+    static async getTeamTasks(filters, actor) {
+        this.requirePermission(actor, "tasks.team.read");
+
+        if (!this.isManager(actor)) {
+            throw new Error("You are not authorized to view team tasks.");
+        }
+
+        return TaskModel.getTasks({
+            ...filters,
+        });
+    }
+
+    // ========================================================
+    // 5. UPDATE TASK
+    // ========================================================
+
+    static async updateTask(taskId, data, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        await this.requireTaskEditAccess(task, actor);
+
+        this.validateTaskData(data, true);
+
+        const userId = this.getUserId(actor);
+
+        const updated = await TaskModel.updateTask(
+            task.id,
+            data,
+            userId
+        );
+
+        if (
+            Object.prototype.hasOwnProperty.call(data, "due_date") &&
+            updated.due_date
+        ) {
+            const assignees = await TaskModel.getAssignees(task.id);
+
+            const reminderUsers = new Set([
+                userId,
+                ...assignees.map((item) => Number(item.employee_id)),
+            ]);
+
+            await this.createTaskReminders(
+                task.id,
+                [...reminderUsers],
+                updated.due_date
+            );
+        }
+
+        return updated;
+    }
+
+    // ========================================================
+    // 6. DELETE TASK
+    // ========================================================
+
+    static async deleteTask(taskId, actor) {
+        this.requirePermission(actor, "tasks.delete");
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        const userId = this.getUserId(actor);
+
+        if (
+            !this.isAdmin(actor) &&
+            !this.isManager(actor) &&
+            Number(task.created_by) !== userId
+        ) {
+            throw new Error("You are not authorized to delete this task.");
+        }
+
+        return TaskModel.deleteTask(task.id, userId);
+    }
+
+    // ========================================================
+    // 7. ASSIGN EMPLOYEES
+    // ========================================================
+
+    static async assignEmployees(taskId, employeeIds, actor) {
+        this.requirePermission(actor, "tasks.assign");
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        if (!Array.isArray(employeeIds) || !employeeIds.length) {
+            throw new Error("Select at least one employee.");
+        }
+
+        const ids = [
+            ...new Set(
+                employeeIds.map((id) =>
+                    this.validateId(id, "Employee ID")
+                )
+            ),
+        ];
+
+        const result = await TaskModel.assignEmployees(
+            task.id,
+            ids,
+            this.getUserId(actor)
+        );
+
+        return result;
+    }
+
+    // ========================================================
+    // 8. REMOVE ASSIGNEE
+    // ========================================================
+
+    static async removeAssignee(taskId, employeeId, actor) {
+        this.requirePermission(actor, "tasks.assign");
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        return TaskModel.removeAssignee(
+            task.id,
+            this.validateId(employeeId, "Employee ID"),
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 9. UPDATE TASK STATUS
+    // ========================================================
+
+    static async updateStatus(taskId, status, remarks, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        if (!STATUSES.includes(status)) {
+            throw new Error("Invalid task status.");
+        }
+
+        await this.requireTaskEditAccess(task, actor);
+
+        if (status === "Completed") {
+            await this.validateCompletion(task, remarks);
+        }
+
+        return TaskModel.updateTask(
+            task.id,
+            {
+                status,
+                ...(remarks !== undefined
+                    ? { completion_remarks: remarks }
+                    : {}),
+            },
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 10. COMPLETION VALIDATION
+    // ========================================================
+
+    static async validateCompletion(task, remarks) {
+        if (task.require_subtasks_completion) {
+            const subtasks = await TaskModel.getSubtasks(task.id);
+
+            const incomplete = subtasks.filter(
+                (item) =>
+                    item.is_required &&
+                    !item.is_completed
+            );
+
+            if (incomplete.length > 0) {
+                throw new Error(
+                    "Complete all required subtasks before completing this task."
+                );
+            }
+        }
+
+        if (
+            task.require_completion_remarks &&
+            !(remarks || task.completion_remarks || "").trim()
+        ) {
+            throw new Error(
+                "Completion remarks are required."
+            );
+        }
+    }
+
+    // ========================================================
+    // 11. SUBTASK OPERATIONS
+    // ========================================================
+
+    static async createSubtask(taskId, data, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        await this.requireTaskEditAccess(task, actor);
+
+        if (
+            typeof data.title !== "string" ||
+            !data.title.trim()
+        ) {
+            throw new Error("Subtask title is required.");
+        }
+
+        return TaskModel.createSubtask(
+            task.id,
+            data,
+            this.getUserId(actor)
+        );
+    }
+
+    static async toggleSubtask(subtaskId, isCompleted, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const id = this.validateId(subtaskId, "Subtask ID");
+
+        if (typeof isCompleted !== "boolean") {
+            throw new Error("isCompleted must be true or false.");
+        }
+
+        const subtasksResult = await TaskModel.getSubtasksById?.(id);
+
+        if (!subtasksResult) {
+            throw new Error("Subtask not found.");
+        }
+
+        const task = await this.requireTaskAccess(
+            subtasksResult.task_id,
+            actor
+        );
+
+        await this.requireTaskEditAccess(task, actor);
+
+        return TaskModel.toggleSubtask(
+            id,
+            isCompleted,
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 12. LIST MANAGEMENT
+    // ========================================================
+
+    static async createList(data, actor) {
+        this.requirePermission(actor, "tasks.create");
+
+        if (!data.name || !data.name.trim()) {
+            throw new Error("List name is required.");
+        }
+
+if (data.visibility !== undefined && data.visibility !== null) {
+    data.visibility = this.normalizeVisibility(data.visibility);
+}
+
+        return TaskModel.createList(
+            data,
+            this.getUserId(actor)
+        );
+    }
+
+    static async getLists(actor) {
+        this.requirePermission(actor, "tasks.lists.read");
+
+        return TaskModel.getLists(
+            this.getUserId(actor)
+        );
+    }
+
+    static async updateList(listId, data, actor) {
+        this.requirePermission(actor, "tasks.update");
+
+        return TaskModel.updateList(
+            this.validateId(listId, "List ID"),
+            data,
+            this.getUserId(actor)
+        );
+    }
+
+    static async deleteList(listId, actor) {
+        this.requirePermission(actor, "tasks.delete");
+
+        return TaskModel.deleteList(
+            this.validateId(listId, "List ID"),
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 13. COMMENTS
+    // ========================================================
+
+    static async addComment(taskId, comment, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+        await this.requireTaskEditAccess(task, actor);
+
+        if (
+            typeof comment !== "string" ||
+            !comment.trim()
+        ) {
+            throw new Error("Comment cannot be empty.");
+        }
+
+        const result = await TaskModel.addComment(
+            task.id,
+            this.getUserId(actor),
+            comment.trim()
+        );
+
+        // Notify creator when someone else comments.
+        if (Number(task.created_by) !== this.getUserId(actor)) {
+            await TaskModel.createNotification({
+                user_id: task.created_by,
+                task_id: task.id,
+                notification_type: "new_comment",
+                title: "New task comment",
+                message: `A new comment was added to task: ${task.title}`,
+            });
+        }
+
+        return result;
+    }
+
+    static async getComments(taskId, actor) {
+        this.requireAnyPermission(actor, ["tasks.read", "tasks.team.read"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        return TaskModel.getComments(task.id);
+    }
+
+    static async updateComment(commentId, comment, actor) {
+        this.requirePermission(actor, "tasks.update");
+
+        if (!comment || !comment.trim()) {
+            throw new Error("Comment cannot be empty.");
+        }
+
+        return TaskModel.updateComment(
+            this.validateId(commentId, "Comment ID"),
+            this.getUserId(actor),
+            comment.trim()
+        );
+    }
+
+    static async deleteComment(commentId, actor) {
+        this.requirePermission(actor, "tasks.delete");
+
+        return TaskModel.deleteComment(
+            this.validateId(commentId, "Comment ID"),
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 14. ATTACHMENTS
+    // ========================================================
+
+    static async addAttachment(data, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(
+            data.task_id,
+            actor
+        );
+        await this.requireTaskEditAccess(task, actor);
+
+        return TaskModel.addAttachment({
+            ...data,
+            task_id: task.id,
+            uploaded_by: this.getUserId(actor),
+        });
+    }
+
+    static async getAttachments(taskId, actor) {
+        this.requireAnyPermission(actor, ["tasks.read", "tasks.team.read"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        return TaskModel.getAttachments(task.id);
+    }
+
+    static async deleteAttachment(attachmentId, actor) {
+        this.requirePermission(actor, "tasks.delete");
+
+        return TaskModel.deleteAttachment(
+            this.validateId(attachmentId, "Attachment ID")
+        );
+    }
+
+    // ========================================================
+    // 15. NOTIFICATIONS
+    // ========================================================
+
+    static async getNotifications(actor, unreadOnly = false) {
+        this.requirePermission(actor, "tasks.notifications.read");
+
+        return TaskModel.getNotifications(
+            this.getUserId(actor),
+            unreadOnly
+        );
+    }
+
+    static async markNotificationRead(notificationId, actor) {
+        this.requirePermission(actor, "tasks.notifications.read");
+
+        return TaskModel.markNotificationRead(
+            this.validateId(notificationId, "Notification ID"),
+            this.getUserId(actor)
+        );
+    }
+
+    static async markAllNotificationsRead(actor) {
+        this.requirePermission(actor, "tasks.notifications.read");
+
+        return TaskModel.markAllNotificationsRead(
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 16. REMINDERS
+    // ========================================================
+
+    static async createTaskReminders(taskId, userIds, dueDate) {
+        const due = new Date(dueDate);
+
+        if (Number.isNaN(due.getTime())) {
+            throw new Error("Invalid task due date.");
+        }
+
+        const reminderOffsets = {
+            "1_day_before": 24 * 60 * 60 * 1000,
+            "1_hour_before": 60 * 60 * 1000,
+            "30_minutes_before": 30 * 60 * 1000,
+            "at_due_time": 0,
+        };
+
+        for (const userId of userIds) {
+            for (const [type, offset] of Object.entries(reminderOffsets)) {
+                const scheduledAt = new Date(
+                    due.getTime() - offset
+                );
+
+                if (scheduledAt <= new Date()) {
+                    continue;
+                }
+
+                await TaskModel.createReminder({
+                    task_id: taskId,
+                    user_id: userId,
+                    reminder_type: type,
+                    scheduled_at: scheduledAt,
+                });
+            }
+        }
+    }
+
+    static async getPendingReminders(actor) {
+        this.requirePermission(actor, "tasks.manage_reminders");
+
+        return TaskModel.getPendingReminders();
+    }
+
+    static async markReminderSent(reminderId, actor) {
+        this.requirePermission(actor, "tasks.manage_reminders");
+
+        return TaskModel.markReminderSent(
+            this.validateId(reminderId, "Reminder ID")
+        );
+    }
+
+    // ========================================================
+    // 17. ACTIVITY HISTORY
+    // ========================================================
+
+    static async getActivity(taskId, actor) {
+        this.requireAnyPermission(actor, ["tasks.read", "tasks.team.read"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+
+        return TaskModel.getActivity(task.id);
+    }
+
+    // ========================================================
+    // 18. TASK REVIEW
+    // ========================================================
+
+    static async submitForReview(taskId, remarks, actor) {
+        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+
+        const task = await this.requireTaskAccess(taskId, actor);
+        await this.requireTaskEditAccess(task, actor);
+
+        await this.validateCompletion(task, remarks);
+
+        const result = await TaskModel.createReview({
+            task_id: task.id,
+            submitted_by: this.getUserId(actor),
+            submission_remarks: remarks || null,
+        });
+
+        return result;
+    }
+
+    static async reviewTask(data, actor) {
+        this.requirePermission(actor, "tasks.approve");
+
+        if (!REVIEW_STATUSES.includes(data.status)) {
+            throw new Error("Invalid review status.");
+        }
+
+        return TaskModel.reviewTask({
+            ...data,
+            reviewed_by: this.getUserId(actor),
+        });
+    }
+
+    // ========================================================
+    // 19. CALENDAR
+    // ========================================================
+
+    static async getCalendarTasks(startDate, endDate, actor) {
+        this.requirePermission(actor, "tasks.read");
+
+        if (!startDate || !endDate) {
+            throw new Error("Calendar start and end dates are required.");
+        }
+
+        const start = new Date(startDate);
+        const end = new Date(endDate);
+
+        if (
+            Number.isNaN(start.getTime()) ||
+            Number.isNaN(end.getTime()) ||
+            end <= start
+        ) {
+            throw new Error("Invalid calendar date range.");
+        }
+
+        if (this.isManager(actor)) {
+            this.requirePermission(actor, "tasks.team.read");
+
+            return TaskModel.getTasks({
+                startDate,
+                endDate,
+            });
+        }
+
+        return TaskModel.getCalendarTasks(
+            startDate,
+            endDate,
+            this.getEmployeeId(actor)
+        );
+    }
+
+    // ========================================================
+    // 20. DASHBOARD
+    // ========================================================
+
+    static async getDashboardSummary(actor) {
+        if (this.isAdmin(actor) || this.isManager(actor)) {
+            this.requirePermission(actor, "tasks.reports.read");
+
+            return TaskModel.getDashboardSummary();
+        }
+
+        this.requirePermission(actor, "tasks.read");
+
+        return TaskModel.getDashboardSummary({
+            userId: this.getEmployeeId(actor),
+        });
+    }
+
+    // ========================================================
+    // 21. REPORTS
+    // ========================================================
+
+    static async getEmployeeReport(actor) {
+        this.requirePermission(actor, "tasks.reports.read");
+
+        if (!this.isManager(actor)) {
+            throw new Error("You are not authorized to access team reports.");
+        }
+
+        return TaskModel.getEmployeeTaskReport();
+    }
+
+    static async getPriorityReport(actor) {
+        this.requirePermission(actor, "tasks.reports.read");
+
+        if (!this.isManager(actor)) {
+            throw new Error("You are not authorized to access team reports.");
+        }
+
+        return TaskModel.getPriorityReport();
+    }
+
+    static async getTaskReportData(filters, actor) {
+        this.requirePermission(actor, "tasks.reports.read");
+
+        if (!this.isManager(actor)) {
+            throw new Error("You are not authorized to access team reports.");
+        }
+
+        return TaskModel.getTasks({
+            ...filters,
+            limit: 10000,
+            offset: 0,
+        });
+    }
+
+    // ========================================================
+    // 22. RECURRING TASK RULES
+    // ========================================================
+
+    static async createRecurringRule(data, actor) {
+        this.requirePermission(actor, "tasks.manage_recurring");
+
+        const allowedFrequencies = [
+            "daily",
+            "weekly",
+            "monthly",
+        ];
+
+        if (!allowedFrequencies.includes(data.frequency)) {
+            throw new Error("Invalid recurring frequency.");
+        }
+
+        if (!data.start_date) {
+            throw new Error("Recurring start date is required.");
+        }
+
+        if (
+            data.interval_value !== undefined &&
+            (
+                !Number.isInteger(Number(data.interval_value)) ||
+                Number(data.interval_value) < 1
+            )
+        ) {
+            throw new Error("Recurring interval must be a positive integer.");
+        }
+
+        if (
+            data.frequency === "weekly" &&
+            data.weekdays !== undefined &&
+            (
+                !Array.isArray(data.weekdays) ||
+                data.weekdays.some(
+                    (day) =>
+                        !Number.isInteger(day) ||
+                        day < 0 ||
+                        day > 6
+                )
+            )
+        ) {
+            throw new Error("Invalid recurring weekdays.");
+        }
+
+        if (
+            data.frequency === "monthly" &&
+            data.day_of_month !== undefined &&
+            (
+                !Number.isInteger(data.day_of_month) ||
+                data.day_of_month < 1 ||
+                data.day_of_month > 31
+            )
+        ) {
+            throw new Error("Invalid monthly day.");
+        }
+
+        return TaskModel.createRecurringRule(
+            data,
+            this.getUserId(actor)
+        );
+    }
+
+    // ========================================================
+    // 23. RECURRING RULES READY TO RUN
+    // ========================================================
+
+    static async getRecurringRules(actor) {
+        this.requirePermission(actor, "tasks.manage_recurring");
+
+        return TaskModel.getRecurringRules();
+    }
+
+    static async updateRecurringRun(ruleId, nextRunAt, actor) {
+        this.requirePermission(actor, "tasks.manage_recurring");
+
+        const nextDate = new Date(nextRunAt);
+
+        if (Number.isNaN(nextDate.getTime())) {
+            throw new Error("Invalid next recurring date.");
+        }
+
+        return TaskModel.updateRecurringRun(
+            this.validateId(ruleId, "Recurring rule ID"),
+            nextDate
+        );
+    }
+}
+
+module.exports = TaskService;

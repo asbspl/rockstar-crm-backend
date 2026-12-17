@@ -62,6 +62,20 @@ async function ensureRequiredPermissions() {
     { key: "kyc.download", name: "KYC Download" },
     { key: "settings.read", name: "Settings Read" },
     { key: "settings.update", name: "Settings Update" },
+        // Task Management permissions
+    { key: "tasks.read", name: "Tasks Read" },
+    { key: "tasks.create", name: "Tasks Create" },
+    { key: "tasks.update", name: "Tasks Update" },
+    { key: "tasks.delete", name: "Tasks Delete" },
+    { key: "tasks.team.read", name: "Team Tasks Read" },
+    { key: "tasks.lists.read", name: "Task Lists Read" },
+    { key: "tasks.notifications.read", name: "Task Notifications Read" },
+    { key: "tasks.reports.read", name: "Task Reports Read" },
+    { key: "tasks.assign", name: "Task Assign" },
+    { key: "tasks.approve", name: "Task Approve" },
+    { key: "tasks.update_assigned", name: "Update Assigned Tasks" },
+    { key: "tasks.manage_recurring", name: "Manage Recurring Tasks" },
+    { key: "tasks.manage_reminders", name: "Manage Task Reminders" },
   ];
 
   for (const permission of requiredPermissions) {

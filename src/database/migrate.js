@@ -101,6 +101,18 @@ const fieldTrackingRouteGapRecoveryMigrationPath = path.join(
   "0028_field_tracking_route_gap_recovery.sql"
 );
 
+const taskManagementMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0029_task_management.sql"
+);
+
+const taskRbacMigrationPath = path.join(
+  __dirname,
+  "migrations",
+  "0030_task_rbac.sql"
+);
+
 const expectedColumns = {
   id: {
     type: "bigint",
@@ -549,6 +561,8 @@ async function runMigration() {
       await client.query(readMigration(fieldTrackingHealthMigrationPath));
       await client.query(readMigration(fieldTrackingMatchedRoutesMigrationPath));
 await client.query(readMigration(fieldTrackingRouteGapRecoveryMigrationPath));
+      await client.query(readMigration(taskManagementMigrationPath));
+      await client.query(readMigration(taskRbacMigrationPath));
 
       await client.query("COMMIT");
 
@@ -567,6 +581,8 @@ await client.query(readMigration(fieldTrackingRouteGapRecoveryMigrationPath));
           "audit logs ready",
           "dynamic RBAC ready",
           "field tracking ready",
+          "task management ready",
+          "task RBAC ready",
         ].join("; ") + "."
       );
 
@@ -620,8 +636,9 @@ async function runDynamicRbacMigration() {
     }
 
     await client.query(readMigration(dynamicRbacMigrationPath));
+    await client.query(readMigration(taskRbacMigrationPath));
     await client.query("COMMIT");
-    console.log("Dynamic RBAC migration verified successfully.");
+    console.log("Dynamic and task RBAC migrations verified successfully.");
   } catch (error) {
     if (client) {
       try {
