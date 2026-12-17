@@ -19,6 +19,7 @@ const quotationRoutes = require("./quotations.routes");
 const orderRoutes = require("./order.routes");
 const createActivityRoutes = require("./activity.routes");
 const fieldTrackingRoutes = require("./field-tracking.routes");
+const tasksRoutes = require("./tasks.routes");
 
 
 function createApiRoutes(config) {
@@ -63,7 +64,10 @@ router.use("/quotations", quotationRoutes);
 router.use("/orders", orderRoutes);
 
 router.use("/activity", createActivityRoutes(config));
+
 router.use("/field-tracking", fieldTrackingRoutes);
+
+router.use("/tasks", tasksRoutes);
 
   return router;
 }
