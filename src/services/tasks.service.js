@@ -1,5 +1,9 @@
 
 const TaskModel = require("../models/task.model");
+const pool = require("../config/db");
+
+const fs = require("fs/promises");
+const path = require("path");
 
 // ============================================================
 // TASK SERVICE
@@ -59,21 +63,58 @@ class TaskService {
         return Number(userId);
     }
 
-    static getEmployeeId(actor) {
-        const employeeId =
-            actor?.employeeId ||
-            actor?.employee_id ||
-            actor?.user?.employee_id ||
-            actor?.user?.employeeId;
+static async getEmployeeId(actor) {
+    // 1. First use existing employee mapping
+    const employeeId =
+        actor?.employeeId ||
+        actor?.employee_id ||
+        actor?.user?.employee_id ||
+        actor?.user?.employeeId;
 
-        if (!employeeId) {
-            throw new Error(
-                "Employee mapping is required for this operation."
-            );
+    if (employeeId) {
+        const parsedId = Number(employeeId);
+
+        if (Number.isInteger(parsedId) && parsedId > 0) {
+            return parsedId;
         }
-
-        return Number(employeeId);
     }
+
+    // 2. If mapping is missing, resolve using authenticated email
+    const email = String(
+        actor?.email || actor?.user?.email || ""
+    ).trim();
+
+    if (!email) {
+        throw new Error(
+            "Employee mapping is missing and authenticated email is unavailable."
+        );
+    }
+
+    // 3. Read-only lookup. No database records are modified.
+    const result = await pool.query(
+        `SELECT id
+         FROM public.employees
+         WHERE LOWER(TRIM(email)) = LOWER(TRIM($1))
+           AND LOWER(TRIM(status)) = 'active'
+         ORDER BY id
+         LIMIT 2`,
+        [email]
+    );
+
+    if (result.rows.length === 0) {
+        throw new Error(
+            "No active employee found for your login email."
+        );
+    }
+
+    if (result.rows.length > 1) {
+        throw new Error(
+            "Multiple active employees found for your login email. Please contact administrator."
+        );
+    }
+
+    return Number(result.rows[0].id);
+}
 
     static getPermissions(actor) {
         return Array.isArray(actor?.permissions)
@@ -384,6 +425,16 @@ class TaskService {
     // 1. CREATE TASK
     // ========================================================
 
+    static async getEmployeeOptions(actor) {
+    this.requireAnyPermission(actor, [
+        "tasks.create",
+        "tasks.assign",
+        "tasks.update"
+    ]);
+
+    return TaskModel.getEmployeeOptions();
+}
+
     static async createTask(data, actor) {
         this.requirePermission(actor, "tasks.create");
 
@@ -479,7 +530,7 @@ class TaskService {
         this.requirePermission(actor, "tasks.read");
 
         const userId = this.getUserId(actor);
-        const employeeId = this.getEmployeeId(actor);
+        const employeeId = await this.getEmployeeId(actor);
 
         return TaskModel.getTasks({
             ...filters,
@@ -499,9 +550,10 @@ class TaskService {
             throw new Error("You are not authorized to view team tasks.");
         }
 
-        return TaskModel.getTasks({
-            ...filters,
-        });
+return TaskModel.getTasks({
+    ...filters,
+    visibility: "team",
+});
     }
 
     // ========================================================
@@ -701,6 +753,55 @@ class TaskService {
         );
     }
 
+        static async updateSubtask(subtaskId, data, actor) {
+        this.requireAnyPermission(actor, [
+            "tasks.update",
+            "tasks.update_assigned"
+        ]);
+
+        const id = this.validateId(subtaskId, "Subtask ID");
+        const subtask = await TaskModel.getSubtaskById(id);
+
+        if (!subtask) {
+            throw new Error("Subtask not found.");
+        }
+
+        const task = await this.requireTaskAccess(subtask.task_id, actor);
+        await this.requireTaskEditAccess(task, actor);
+
+        if (typeof data.title !== "string" || !data.title.trim()) {
+            throw new Error("Subtask title is required.");
+        }
+
+        return TaskModel.updateSubtask(
+            id,
+            {
+                title: data.title.trim(),
+                sort_order: data.sort_order ?? subtask.sort_order
+            },
+            this.getUserId(actor)
+        );
+    }
+
+    static async deleteSubtask(subtaskId, actor) {
+        this.requireAnyPermission(actor, [
+            "tasks.update",
+            "tasks.update_assigned"
+        ]);
+
+        const id = this.validateId(subtaskId, "Subtask ID");
+        const subtask = await TaskModel.getSubtaskById(id);
+
+        if (!subtask) {
+            throw new Error("Subtask not found.");
+        }
+
+        const task = await this.requireTaskAccess(subtask.task_id, actor);
+        await this.requireTaskEditAccess(task, actor);
+
+        return TaskModel.deleteSubtask(id);
+    }
+
     static async toggleSubtask(subtaskId, isCompleted, actor) {
         this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
 
@@ -710,18 +811,18 @@ class TaskService {
             throw new Error("isCompleted must be true or false.");
         }
 
-        const subtasksResult = await TaskModel.getSubtasksById?.(id);
+const subtask = await TaskModel.getSubtaskById(id);
 
-        if (!subtasksResult) {
-            throw new Error("Subtask not found.");
-        }
+if (!subtask) {
+    throw new Error("Subtask not found.");
+}
 
-        const task = await this.requireTaskAccess(
-            subtasksResult.task_id,
-            actor
-        );
+const task = await this.requireTaskAccess(
+    subtask.task_id,
+    actor
+);
 
-        await this.requireTaskEditAccess(task, actor);
+await this.requireTaskEditAccess(task, actor);
 
         return TaskModel.toggleSubtask(
             id,
@@ -846,18 +947,20 @@ if (data.visibility !== undefined && data.visibility !== null) {
         );
     }
 
-    // ========================================================
-    // 14. ATTACHMENTS
-    // ========================================================
-
     static async addAttachment(data, actor) {
-        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+        this.requireAnyPermission(actor, [
+            "tasks.update",
+            "tasks.update_assigned"
+        ]);
 
-        const task = await this.requireTaskAccess(
-            data.task_id,
-            actor
-        );
+        const task = await this.requireTaskAccess(data.task_id, actor);
         await this.requireTaskEditAccess(task, actor);
+
+        const existingAttachments = await TaskModel.getAttachments(task.id);
+
+        if (existingAttachments.length >= 4) {
+            throw new Error("Maximum 4 attachments are allowed per task.");
+        }
 
         return TaskModel.addAttachment({
             ...data,
@@ -867,19 +970,52 @@ if (data.visibility !== undefined && data.visibility !== null) {
     }
 
     static async getAttachments(taskId, actor) {
-        this.requireAnyPermission(actor, ["tasks.read", "tasks.team.read"]);
+        this.requireAnyPermission(actor, [
+            "tasks.read",
+            "tasks.team.read"
+        ]);
 
         const task = await this.requireTaskAccess(taskId, actor);
 
         return TaskModel.getAttachments(task.id);
     }
-
     static async deleteAttachment(attachmentId, actor) {
-        this.requirePermission(actor, "tasks.delete");
+        this.requireAnyPermission(actor, [
+            "tasks.update",
+            "tasks.update_assigned"
+        ]);
 
-        return TaskModel.deleteAttachment(
-            this.validateId(attachmentId, "Attachment ID")
+        const id = this.validateId(attachmentId, "Attachment ID");
+
+        const attachment = await TaskModel.getAttachmentById(id);
+
+        if (!attachment) {
+            throw new Error("Attachment not found.");
+        }
+
+        const task = await this.requireTaskAccess(
+            attachment.task_id,
+            actor
         );
+
+        await this.requireTaskEditAccess(task, actor);
+
+        // Delete only files inside backend/uploads/tasks
+        const uploadDir = path.resolve(__dirname, "../../uploads/tasks");
+        const filePath = path.resolve(
+            uploadDir,
+            path.basename(attachment.stored_file_name || "")
+        );
+
+        if (filePath.startsWith(uploadDir + path.sep)) {
+            await fs.unlink(filePath).catch((error) => {
+                if (error.code !== "ENOENT") {
+                    throw error;
+                }
+            });
+        }
+
+        return TaskModel.deleteAttachment(id);
     }
 
     // ========================================================
@@ -1040,12 +1176,13 @@ if (data.visibility !== undefined && data.visibility !== null) {
                 endDate,
             });
         }
+const employeeId = await this.getEmployeeId(actor);
 
-        return TaskModel.getCalendarTasks(
-            startDate,
-            endDate,
-            this.getEmployeeId(actor)
-        );
+return TaskModel.getCalendarTasks(
+    startDate,
+    endDate,
+    employeeId
+);
     }
 
     // ========================================================
@@ -1061,9 +1198,11 @@ if (data.visibility !== undefined && data.visibility !== null) {
 
         this.requirePermission(actor, "tasks.read");
 
-        return TaskModel.getDashboardSummary({
-            userId: this.getEmployeeId(actor),
-        });
+const employeeId = await this.getEmployeeId(actor);
+
+return TaskModel.getDashboardSummary({
+    userId: employeeId,
+});
     }
 
     // ========================================================

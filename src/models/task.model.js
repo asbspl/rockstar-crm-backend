@@ -379,20 +379,25 @@ creator.full_name AS creator_name,
         SELECT
             t.*,
 
-            COALESCE(
-                (
-                    SELECT JSON_AGG(
-                        JSON_BUILD_OBJECT(
-                            'employee_id', ta.employee_id,
-                            'is_active', ta.is_active
-                        )
-                    )
-                    FROM public.task_assignees ta
-                    WHERE ta.task_id = t.id
-                      AND ta.is_active = TRUE
-                ),
-                '[]'::JSON
-            ) AS assignees,
+COALESCE(
+    (
+        SELECT JSON_AGG(
+            JSON_BUILD_OBJECT(
+                'employee_id', ta.employee_id,
+                'employee_name', e.employee_name,
+                'employee_code', e.employee_code,
+                'is_active', ta.is_active
+            )
+            ORDER BY ta.assigned_at ASC
+        )
+        FROM public.task_assignees ta
+        LEFT JOIN public.employees e
+            ON e.id = ta.employee_id
+        WHERE ta.task_id = t.id
+          AND ta.is_active = TRUE
+    ),
+    '[]'::JSON
+) AS assignees,
 
             (
                 SELECT COUNT(*)::INTEGER
@@ -729,20 +734,39 @@ creator.full_name AS creator_name,
     // 8. GET TASK ASSIGNEES
     // ========================================================
 
-    async getAssignees(taskId) {
-        const result = await pool.query(
-            `
-            SELECT *
-            FROM public.task_assignees
-            WHERE task_id = $1
-              AND is_active = TRUE
-            ORDER BY assigned_at ASC
-            `,
-            [taskId]
-        );
+async getAssignees(taskId) {
+    const result = await pool.query(
+        `
+        SELECT
+            ta.*,
+            e.employee_name,
+            e.employee_code
+        FROM public.task_assignees ta
+        LEFT JOIN public.employees e
+            ON e.id = ta.employee_id
+        WHERE ta.task_id = $1
+          AND ta.is_active = TRUE
+        ORDER BY ta.assigned_at ASC
+        `,
+        [taskId]
+    );
 
-        return result.rows;
-    },
+    return result.rows;
+},
+
+    async getEmployeeOptions() {
+    const result = await pool.query(`
+        SELECT
+            id,
+            employee_name,
+            employee_code
+        FROM public.employees
+        WHERE LOWER(TRIM(COALESCE(status, ''))) = 'active'
+        ORDER BY employee_name ASC, id ASC
+    `);
+
+    return result.rows;
+},
 
     // ========================================================
     // 9. CREATE SUBTASK
@@ -792,6 +816,20 @@ creator.full_name AS creator_name,
 
         return result.rows;
     },
+
+    async getSubtaskById(subtaskId) {
+    const result = await pool.query(
+        `
+        SELECT *
+        FROM public.task_subtasks
+        WHERE id = $1
+        LIMIT 1
+        `,
+        [subtaskId]
+    );
+
+    return result.rows[0] || null;
+},
 
     // ========================================================
     // 11. UPDATE SUBTASK
@@ -1177,6 +1215,15 @@ creator.full_name AS creator_name,
 
         return result.rows;
     },
+
+    async getAttachmentById(attachmentId) {
+    const result = await pool.query(
+        `SELECT * FROM public.task_attachments WHERE id = $1`,
+        [attachmentId]
+    );
+
+    return result.rows[0] || null;
+},
 
     // ========================================================
     // 22. DELETE ATTACHMENT
