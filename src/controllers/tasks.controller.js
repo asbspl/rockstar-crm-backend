@@ -237,7 +237,7 @@ async handle(res, callback, successMessage = "Success", statusCode = 200) {
             () => TaskService.updateStatus(
                 req.params.taskId,
                 req.body.status,
-                req.body.remarks,
+                req.body.remarks ?? req.body.completion_remarks,
                 TaskController.getActor(req)
             ),
             "Task status updated successfully."

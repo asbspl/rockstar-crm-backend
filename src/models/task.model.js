@@ -120,6 +120,7 @@ const TaskModel = {
             }
 
             // Create subtasks
+            // Create subtasks
             for (let index = 0; index < subtasks.length; index++) {
                 const subtask = subtasks[index];
 
@@ -131,9 +132,10 @@ const TaskModel = {
                         description,
                         sort_order,
                         is_required,
+                        priority,
                         created_by
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
                     `,
                     [
                         task.id,
@@ -141,6 +143,7 @@ const TaskModel = {
                         subtask.description || null,
                         index,
                         subtask.is_required !== false,
+                        subtask.priority || "Medium",
                         userId,
                     ]
                 );
@@ -208,8 +211,10 @@ creator.full_name AS creator_name,
                                 'title', ts.title,
                                 'description', ts.description,
                                 'sort_order', ts.sort_order,
-                                'is_completed', ts.is_completed,
+                                    'is_completed', ts.is_completed,
                                 'is_required', ts.is_required,
+                                'status', ts.status,
+                                'priority', ts.priority,
                                 'completed_by', ts.completed_by,
                                 'completed_at', ts.completed_at
                             )
@@ -242,13 +247,16 @@ creator.full_name AS creator_name,
     // ========================================================
 
 
+
     async getTasks(filters = {}) {
         const {
             userId,
             employeeId,
+            listType,
+            isSuperAdmin = false,
+            visibility,
             status,
             priority,
-            visibility,
             listId,
             relatedType,
             relatedId,
@@ -263,11 +271,10 @@ creator.full_name AS creator_name,
         const conditions = ["t.is_deleted = FALSE"];
         const values = [];
 
-        // Supports multiple SQL placeholders safely.
         const addCondition = (condition, ...params) => {
             let index = 0;
 
-            const sqlCondition = condition.replace(/\?/g, () => {
+            const sql = condition.replace(/\?/g, () => {
                 if (index >= params.length) {
                     throw new Error("SQL parameter mismatch in task filter.");
                 }
@@ -280,40 +287,88 @@ creator.full_name AS creator_name,
                 throw new Error("SQL parameter mismatch in task filter.");
             }
 
-            conditions.push(sqlCondition);
+            conditions.push(sql);
         };
 
-        // My Tasks: tasks created by user OR assigned to employee.
-        if (userId && employeeId) {
+        // =========================================
+        // MY TASKS
+        // =========================================
+        if (listType === "my") {
+            addCondition(
+                `
+            t.created_by = ?
+            AND LOWER(t.visibility) = 'private'
+            `,
+                userId
+            );
+        }
+
+        // =========================================
+        // SUPER ADMIN TEAM TASKS
+        // =========================================
+        else if (listType === "team" && isSuperAdmin) {
             addCondition(
                 `
             (
-                t.created_by = ?
-                OR EXISTS (
-                    SELECT 1
-                    FROM public.task_assignees ta
-                    WHERE ta.task_id = t.id
-                      AND ta.employee_id = ?
-                      AND ta.is_active = TRUE
+                LOWER(t.visibility) = 'team'
+
+                OR
+
+                (
+                    LOWER(t.visibility) = 'private'
+                    AND
+                    (
+                        t.created_by <> ?
+
+                        OR EXISTS (
+                            SELECT 1
+                            FROM public.task_assignees ta
+                            WHERE ta.task_id = t.id
+                              AND ta.is_active = TRUE
+                        )
+                    )
                 )
             )
             `,
-                userId,
-                employeeId
+                userId
             );
-        } else if (userId) {
-            addCondition("t.created_by = ?", userId);
-        } else if (employeeId) {
+        }
+
+        // =========================================
+        // EMPLOYEE TEAM TASKS
+        // =========================================
+        else if (listType === "team" && employeeId) {
             addCondition(
                 `
-            EXISTS (
-                SELECT 1
-                FROM public.task_assignees ta
-                WHERE ta.task_id = t.id
-                  AND ta.employee_id = ?
-                  AND ta.is_active = TRUE
+            (
+                (
+                    LOWER(t.visibility) = 'team'
+                    AND EXISTS (
+                        SELECT 1
+                        FROM public.task_assignees ta
+                        WHERE ta.task_id = t.id
+                          AND ta.employee_id = ?
+                          AND ta.is_active = TRUE
+                    )
+                )
+
+                OR
+
+                (
+                    LOWER(t.visibility) = 'private'
+                    AND t.created_by <> ?
+                    AND EXISTS (
+                        SELECT 1
+                        FROM public.task_assignees ta
+                        WHERE ta.task_id = t.id
+                          AND ta.employee_id = ?
+                          AND ta.is_active = TRUE
+                    )
+                )
             )
             `,
+                employeeId,
+                userId,
                 employeeId
             );
         }
@@ -326,7 +381,7 @@ creator.full_name AS creator_name,
             addCondition("t.priority = ?", priority);
         }
 
-        if (visibility) {
+        if (!listType && visibility) {
             addCondition("t.visibility = ?", visibility);
         }
 
@@ -367,9 +422,7 @@ creator.full_name AS creator_name,
         `);
         }
 
-        values.push(
-            Math.min(Math.max(Number(limit) || 50, 1), 200)
-        );
+        values.push(Math.min(Math.max(Number(limit) || 50, 1), 200));
         const limitParam = `$${values.length}`;
 
         values.push(Math.max(Number(offset) || 0, 0));
@@ -379,25 +432,37 @@ creator.full_name AS creator_name,
         SELECT
             t.*,
 
-COALESCE(
-    (
-        SELECT JSON_AGG(
-            JSON_BUILD_OBJECT(
-                'employee_id', ta.employee_id,
-                'employee_name', e.employee_name,
-                'employee_code', e.employee_code,
-                'is_active', ta.is_active
-            )
-            ORDER BY ta.assigned_at ASC
-        )
-        FROM public.task_assignees ta
-        LEFT JOIN public.employees e
-            ON e.id = ta.employee_id
-        WHERE ta.task_id = t.id
-          AND ta.is_active = TRUE
-    ),
-    '[]'::JSON
-) AS assignees,
+            creator.full_name AS creator_name,
+
+            COALESCE(
+                (
+                    SELECT JSON_AGG(
+                        JSON_BUILD_OBJECT(
+                            'id', ta.id,
+                            'task_id', ta.task_id,
+                            'employee_id', ta.employee_id,
+                            'employee_name', e.employee_name,
+                            'employee_code', e.employee_code,
+                            'assigned_by', ta.assigned_by,
+                            'assigned_by_name', assigner.full_name,
+                            'assigned_at', ta.assigned_at,
+                            'is_active', ta.is_active
+                        )
+                        ORDER BY ta.assigned_at ASC
+                    )
+                    FROM public.task_assignees ta
+
+                    LEFT JOIN public.employees e
+                        ON e.id = ta.employee_id
+
+                    LEFT JOIN public.users assigner
+                        ON assigner.id = ta.assigned_by
+
+                    WHERE ta.task_id = t.id
+                      AND ta.is_active = TRUE
+                ),
+                '[]'::JSON
+            ) AS assignees,
 
             (
                 SELECT COUNT(*)::INTEGER
@@ -409,10 +474,13 @@ COALESCE(
                 SELECT COUNT(*)::INTEGER
                 FROM public.task_subtasks ts
                 WHERE ts.task_id = t.id
-                  AND ts.is_completed = TRUE
+                  AND ts.status = 'Completed'
             ) AS completed_subtasks
 
         FROM public.tasks t
+
+        LEFT JOIN public.users creator
+            ON creator.id = t.created_by
 
         WHERE ${conditions.join(" AND ")}
 
@@ -440,70 +508,73 @@ COALESCE(
     // 4. UPDATE TASK
     // ========================================================
 
-    async updateTask(taskId, data, userId) {
-        const allowedFields = [
-            "title",
-            "description",
-            "priority",
-            "status",
-            "visibility",
-            "list_id",
-            "start_date",
-            "due_date",
-            "related_type",
-            "related_id",
-            "require_subtasks_completion",
-            "require_completion_remarks",
-            "completion_remarks",
-            "review_status",
-            "reviewed_by",
-            "reviewed_at",
-            "review_remarks",
-        ];
 
-        return this.transaction(async (client) => {
-            const existing = await client.query(
-                `
-                SELECT *
-                FROM public.tasks
-                WHERE id = $1
-                  AND is_deleted = FALSE
-                FOR UPDATE
-                `,
-                [taskId]
-            );
+async updateTask(taskId, data, userId) {
+    const allowedFields = [
+        "title",
+        "description",
+        "priority",
+        "status",
+        "visibility",
+        "list_id",
+        "start_date",
+        "due_date",
+        "related_type",
+        "related_id",
+        "require_subtasks_completion",
+        "require_completion_remarks",
+        "completion_remarks",
+        "review_status",
+        "reviewed_by",
+        "reviewed_at",
+        "review_remarks",
+    ];
 
-            if (!existing.rows.length) {
-                return null;
-            }
+    const hasAssigneeUpdate =
+        Object.prototype.hasOwnProperty.call(data, "assignee_ids");
 
-            const oldTask = existing.rows[0];
+    return this.transaction(async (client) => {
+        const existing = await client.query(
+            `
+            SELECT *
+            FROM public.tasks
+            WHERE id = $1
+              AND is_deleted = FALSE
+            FOR UPDATE
+            `,
+            [taskId]
+        );
 
-            const fields = [];
-            const values = [];
+        if (!existing.rows.length) {
+            return null;
+        }
 
-            for (const field of allowedFields) {
-                if (Object.prototype.hasOwnProperty.call(data, field)) {
-                    values.push(data[field]);
+        const oldTask = existing.rows[0];
 
-                    fields.push(
-                        `${field} = $${values.length}`
-                    );
-                }
-            }
+        const fields = [];
+        const values = [];
 
-            if (!fields.length) {
-                return oldTask;
-            }
-
-            // Completion timestamp
-            if (data.status === "Completed") {
-                values.push(new Date());
+        for (const field of allowedFields) {
+            if (Object.prototype.hasOwnProperty.call(data, field)) {
+                values.push(data[field]);
 
                 fields.push(
-                    `completed_at = $${values.length}`
+                    `${field} = $${values.length}`
                 );
-            } else if (data.status && data.status !== "Completed") {
+            }
+        }
+
+        let newTask = oldTask;
+
+        // Update main task fields when supplied.
+        if (fields.length > 0) {
+            if (data.status === "Completed") {
+                values.push(new Date());
+                fields.push(`completed_at = $${values.length}`);
+            } else if (
+                data.status &&
+                data.status !== "Completed"
+            ) {
                 fields.push("completed_at = NULL");
             }
 
@@ -519,13 +590,13 @@ COALESCE(
                 values
             );
 
-            const newTask = updated.rows[0];
+            newTask = updated.rows[0];
 
-            // Record changed fields
+            // Record changed task fields.
             for (const field of allowedFields) {
                 if (
-                    Object.prototype.hasOwnProperty.call(data, field)
-                    && oldTask[field] !== data[field]
+                    Object.prototype.hasOwnProperty.call(data, field) &&
+                    oldTask[field] !== data[field]
                 ) {
                     await client.query(
                         `
@@ -553,10 +624,133 @@ COALESCE(
                     );
                 }
             }
+        }
 
-            return newTask;
-        });
-    },
+        // Synchronize active assignees.
+        if (hasAssigneeUpdate) {
+            const requestedIds = [
+                ...new Set(data.assignee_ids.map(Number))
+            ];
+
+            const currentResult = await client.query(
+                `
+                SELECT employee_id
+                FROM public.task_assignees
+                WHERE task_id = $1
+                  AND is_active = TRUE
+                FOR UPDATE
+                `,
+                [taskId]
+            );
+
+            const currentIds = currentResult.rows.map(
+                (row) => Number(row.employee_id)
+            );
+
+            const requestedSet = new Set(requestedIds);
+            const currentSet = new Set(currentIds);
+
+            const removedIds = currentIds.filter(
+                (id) => !requestedSet.has(id)
+            );
+
+            const addedIds = requestedIds.filter(
+                (id) => !currentSet.has(id)
+            );
+
+            // Deactivate removed employees; preserve history.
+            if (removedIds.length > 0) {
+                await client.query(
+                    `
+                    UPDATE public.task_assignees
+                    SET is_active = FALSE
+                    WHERE task_id = $1
+                      AND employee_id = ANY($2::bigint[])
+                      AND is_active = TRUE
+                    `,
+                    [taskId, removedIds]
+                );
+            }
+
+            // Add new employees or reactivate previous assignments.
+            for (const employeeId of addedIds) {
+                await client.query(
+                    `
+                    INSERT INTO public.task_assignees (
+                        task_id,
+                        employee_id,
+                        assigned_by
+                    )
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (task_id, employee_id)
+                    DO UPDATE SET
+                        is_active = TRUE,
+                        assigned_by = EXCLUDED.assigned_by,
+                        assigned_at = NOW()
+                    `,
+                    [taskId, employeeId, userId]
+                );
+
+                await client.query(
+                    `
+                    INSERT INTO public.task_notifications (
+                        user_id,
+                        task_id,
+                        notification_type,
+                        title,
+                        message
+                    )
+                    VALUES (
+                        $1,
+                        $2,
+                        'task_assigned',
+                        'New task assigned',
+                        'A task has been assigned to you.'
+                    )
+                    `,
+                    [employeeId, taskId]
+                );
+            }
+
+            // Record assignment activity only when something changed.
+            if (addedIds.length > 0 || removedIds.length > 0) {
+                const descriptions = [];
+
+                if (addedIds.length > 0) {
+                    descriptions.push(
+                        `Added employees: ${addedIds.join(", ")}`
+                    );
+                }
+
+                if (removedIds.length > 0) {
+                    descriptions.push(
+                        `Removed employees: ${removedIds.join(", ")}`
+                    );
+                }
+
+                await client.query(
+                    `
+                    INSERT INTO public.task_activity_logs (
+                        task_id,
+                        user_id,
+                        action,
+                        description
+                    )
+                    VALUES ($1, $2, 'reassigned', $3)
+                    `,
+                    [
+                        taskId,
+                        userId,
+                        descriptions.join("; ")
+                    ]
+                );
+            }
+        }
+
+        return newTask;
+    });
+},
+
 
     // ========================================================
     // 5. DELETE TASK - SOFT DELETE
@@ -734,9 +928,9 @@ COALESCE(
     // 8. GET TASK ASSIGNEES
     // ========================================================
 
-async getAssignees(taskId) {
-    const result = await pool.query(
-        `
+    async getAssignees(taskId) {
+        const result = await pool.query(
+            `
         SELECT
             ta.*,
             e.employee_name,
@@ -748,14 +942,14 @@ async getAssignees(taskId) {
           AND ta.is_active = TRUE
         ORDER BY ta.assigned_at ASC
         `,
-        [taskId]
-    );
+            [taskId]
+        );
 
-    return result.rows;
-},
+        return result.rows;
+    },
 
     async getEmployeeOptions() {
-    const result = await pool.query(`
+        const result = await pool.query(`
         SELECT
             id,
             employee_name,
@@ -765,14 +959,21 @@ async getAssignees(taskId) {
         ORDER BY employee_name ASC, id ASC
     `);
 
-    return result.rows;
-},
+        return result.rows;
+    },
 
     // ========================================================
     // 9. CREATE SUBTASK
     // ========================================================
 
     async createSubtask(taskId, data, userId) {
+        const allowedPriorities = ["Urgent", "High", "Medium", "Low"];
+        const priority = data.priority || "Medium";
+
+        if (!allowedPriorities.includes(priority)) {
+            throw new Error("Invalid subtask priority.");
+        }
+
         const result = await pool.query(
             `
             INSERT INTO public.task_subtasks (
@@ -781,17 +982,19 @@ async getAssignees(taskId) {
                 description,
                 sort_order,
                 is_required,
+                priority,
                 created_by
             )
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING *
             `,
             [
                 taskId,
                 data.title,
                 data.description || null,
-                data.sort_order || 0,
-                data.is_required !== false,
+                data.sort_order ?? 0,
+                data.is_required ?? true,
+                priority,
                 userId,
             ]
         );
@@ -818,29 +1021,42 @@ async getAssignees(taskId) {
     },
 
     async getSubtaskById(subtaskId) {
-    const result = await pool.query(
-        `
+        const result = await pool.query(
+            `
         SELECT *
         FROM public.task_subtasks
         WHERE id = $1
         LIMIT 1
         `,
-        [subtaskId]
-    );
+            [subtaskId]
+        );
 
-    return result.rows[0] || null;
-},
+        return result.rows[0] || null;
+    },
 
     // ========================================================
     // 11. UPDATE SUBTASK
     // ========================================================
 
-    async updateSubtask(subtaskId, data, userId) {
+async updateSubtask(subtaskId, data, userId) {
+    if (
+        Object.prototype.hasOwnProperty.call(data, "priority") &&
+        !["Urgent", "High", "Medium", "Low"].includes(data.priority)
+    ) {
+        throw new Error("Invalid subtask priority.");
+    }
+
+    return this.transaction(async (client) => {
         const allowedFields = [
             "title",
             "description",
             "sort_order",
             "is_required",
+            "priority",
+            "status",
+            "is_completed",
+            "completed_by",
+            "completed_at"
         ];
 
         const fields = [];
@@ -859,7 +1075,7 @@ async getAssignees(taskId) {
 
         values.push(subtaskId);
 
-        const result = await pool.query(
+        const result = await client.query(
             `
             UPDATE public.task_subtasks
             SET ${fields.join(", ")}
@@ -869,8 +1085,77 @@ async getAssignees(taskId) {
             values
         );
 
-        return result.rows[0] || null;
-    },
+        if (!result.rows.length) {
+            return null;
+        }
+
+        const subtask = result.rows[0];
+
+        if (data.status !== undefined) {
+            const progressResult = await client.query(
+                `
+                SELECT
+                    COUNT(*)::INTEGER AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'Completed'
+                    )::INTEGER AS completed
+                FROM public.task_subtasks
+                WHERE task_id = $1
+                `,
+                [subtask.task_id]
+            );
+
+            const total = progressResult.rows[0].total;
+            const completed = progressResult.rows[0].completed;
+
+            if (total > 0) {
+                const parentStatus =
+                    total === completed
+                        ? "Completed"
+                        : "In Progress";
+
+await client.query(
+    `
+    UPDATE public.tasks
+    SET
+        status = $1,
+        completed_at = CASE
+            WHEN $2::BOOLEAN THEN NOW()
+            ELSE NULL
+        END,
+        updated_at = NOW()
+    WHERE id = $3
+      AND is_deleted = FALSE
+    `,
+    [
+        parentStatus,
+        parentStatus === "Completed",
+        subtask.task_id
+    ]
+);
+            }
+
+            await client.query(
+                `
+                INSERT INTO public.task_activity_logs (
+                    task_id,
+                    user_id,
+                    action,
+                    description
+                )
+                VALUES ($1, $2, 'subtask_updated', $3)
+                `,
+                [
+                    subtask.task_id,
+                    userId,
+                    `Subtask status changed to ${data.status}`
+                ]
+            );
+        }
+
+        return subtask;
+    });
+},
 
     // ========================================================
     // 12. COMPLETE / UNCOMPLETE SUBTASK
@@ -883,6 +1168,10 @@ async getAssignees(taskId) {
                 UPDATE public.task_subtasks
                 SET
                     is_completed = $1,
+                    status = CASE
+                        WHEN $1 = TRUE THEN 'Completed'
+                        ELSE 'In Progress'
+                    END,
                     completed_by = CASE
                         WHEN $1 = TRUE THEN $2
                         ELSE NULL
@@ -902,6 +1191,48 @@ async getAssignees(taskId) {
             }
 
             const subtask = result.rows[0];
+
+                        // Sync parent task status based on ALL subtasks
+            const progressResult = await client.query(
+                `
+                SELECT
+                    COUNT(*)::INTEGER AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'Completed'
+                    )::INTEGER AS completed
+                FROM public.task_subtasks
+                WHERE task_id = $1
+                `,
+                [subtask.task_id]
+            );
+
+            const total = progressResult.rows[0].total;
+            const completed = progressResult.rows[0].completed;
+
+            if (total > 0) {
+                const parentStatus =
+                    total === completed ? "Completed" : "In Progress";
+
+await client.query(
+    `
+    UPDATE public.tasks
+    SET
+        status = $1,
+        completed_at = CASE
+            WHEN $3::BOOLEAN = TRUE THEN NOW()
+            ELSE NULL
+        END,
+        updated_at = NOW()
+    WHERE id = $2
+      AND is_deleted = FALSE
+    `,
+    [
+        parentStatus,
+        subtask.task_id,
+        parentStatus === "Completed"
+    ]
+);
+            }
 
             await client.query(
                 `
@@ -1217,13 +1548,13 @@ async getAssignees(taskId) {
     },
 
     async getAttachmentById(attachmentId) {
-    const result = await pool.query(
-        `SELECT * FROM public.task_attachments WHERE id = $1`,
-        [attachmentId]
-    );
+        const result = await pool.query(
+            `SELECT * FROM public.task_attachments WHERE id = $1`,
+            [attachmentId]
+        );
 
-    return result.rows[0] || null;
-},
+        return result.rows[0] || null;
+    },
 
     // ========================================================
     // 22. DELETE ATTACHMENT
@@ -1488,6 +1819,8 @@ async getAssignees(taskId) {
     // 32. REVIEW TASK
     // ========================================================
 
+
+  
     async reviewTask(data) {
         return this.transaction(async (client) => {
             const result = await client.query(
@@ -1515,6 +1848,31 @@ async getAssignees(taskId) {
             }
 
             const review = result.rows[0];
+
+            // Approval deny करण्यापूर्वी all subtasks Completed आहेत का ते check करा.
+            if (data.status === "approved") {
+                const progressResult = await client.query(
+                    `
+                    SELECT
+                        COUNT(*)::INTEGER AS total,
+                        COUNT(*) FILTER (
+                            WHERE status = 'Completed'
+                        )::INTEGER AS completed
+                    FROM public.task_subtasks
+                    WHERE task_id = $1
+                    `,
+                    [review.task_id]
+                );
+
+                const total = Number(progressResult.rows[0].total);
+                const completed = Number(progressResult.rows[0].completed);
+
+                if (total !== completed) {
+                    throw new Error(
+                        `Task cannot be approved. Complete all subtasks first (${completed}/${total} completed).`
+                    );
+                }
+            }
 
             await client.query(
                 `
@@ -1562,6 +1920,7 @@ async getAssignees(taskId) {
             return review;
         });
     },
+
 
     // ========================================================
     // 33. GET TASK REVIEWS

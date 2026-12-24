@@ -143,6 +143,12 @@ static async getEmployeeId(actor) {
         );
     }
 
+
+static isSuperAdmin(actor) {
+    return this.getRoles(actor).includes("SUPER_ADMIN");
+}
+
+
     static isManager(actor) {
         const roles = this.getRoles(actor);
 
@@ -435,56 +441,77 @@ static async getEmployeeId(actor) {
     return TaskModel.getEmployeeOptions();
 }
 
-    static async createTask(data, actor) {
-        this.requirePermission(actor, "tasks.create");
 
-        this.validateTaskData(data);
+static async createTask(data, actor) {
+    this.requirePermission(actor, "tasks.create");
 
-        if (Array.isArray(data.assignee_ids) && data.assignee_ids.length > 0) {
-            this.requirePermission(actor, "tasks.assign");
-        }
+    this.validateTaskData(data);
 
-        const userId = this.getUserId(actor);
+    const userId = this.getUserId(actor);
 
-        const payload = {
-            ...data,
-            title: data.title.trim(),
-            assignee_ids: [
-                ...new Set(
-                    (data.assignee_ids || []).map((id) =>
-                        this.validateId(id, "Employee ID")
-                    )
-                ),
-            ],
-            subtasks: data.subtasks || [],
-        };
+    const visibility = String(
+        data.visibility || "team"
+    ).trim().toLowerCase();
 
-        if (
-            payload.visibility === "private" &&
-            payload.assignee_ids.length > 0
-        ) {
-            // Private tasks can be shared with explicitly assigned employees.
-        }
+    let assigneeIds = [
+        ...new Set(
+            (data.assignee_ids || []).map((id) =>
+                this.validateId(id, "Employee ID")
+            )
+        ),
+    ];
 
-        const task = await TaskModel.createTask(payload, userId);
+    // Employee-created PRIVATE task:
+    // Automatically assign it to its creator.
+    if (visibility === "private" && !this.isAdmin(actor)) {
 
-        // Generate reminders for task assignees and creator.
-        if (task.due_date) {
-            const reminderUsers = new Set([userId]);
-
-            for (const employeeId of payload.assignee_ids) {
-                reminderUsers.add(employeeId);
-            }
-
-            await this.createTaskReminders(
-                task.id,
-                [...reminderUsers],
-                task.due_date
+        if (assigneeIds.length > 0) {
+            throw new Error(
+                "Private tasks cannot be manually assigned. They are automatically assigned to their creator."
             );
         }
 
-        return task;
+        const employeeId = await this.getEmployeeId(actor);
+
+        assigneeIds = [employeeId];
     }
+
+    // Explicit assignment requires permission.
+    else if (assigneeIds.length > 0) {
+        this.requirePermission(actor, "tasks.assign");
+    }
+
+    const payload = {
+        ...data,
+        title: data.title.trim(),
+        visibility,
+        assignee_ids: assigneeIds,
+        subtasks: data.subtasks || [],
+    };
+
+    const task = await TaskModel.createTask(
+        payload,
+        userId
+    );
+
+    // Generate reminders.
+    if (task.due_date) {
+        const reminderUsers = new Set([userId]);
+
+        for (const employeeId of assigneeIds) {
+            reminderUsers.add(employeeId);
+        }
+
+        await this.createTaskReminders(
+            task.id,
+            [...reminderUsers],
+            task.due_date
+        );
+    }
+
+    return task;
+}
+
 
     // ========================================================
     // 2. GET TASK DETAILS
@@ -526,77 +553,151 @@ static async getEmployeeId(actor) {
     // 3. MY TASKS
     // ========================================================
 
-    static async getMyTasks(filters, actor) {
-        this.requirePermission(actor, "tasks.read");
 
-        const userId = this.getUserId(actor);
-        const employeeId = await this.getEmployeeId(actor);
+static async getMyTasks(filters, actor) {
+    this.requirePermission(actor, "tasks.read");
 
-        return TaskModel.getTasks({
-            ...filters,
-            userId,
-            employeeId,
-        });
-    }
+    const userId = this.getUserId(actor);
+
+    return TaskModel.getTasks({
+        ...filters,
+        userId,
+        listType: "my",
+    });
+}
+
 
     // ========================================================
     // 4. TEAM TASKS
     // ========================================================
 
-    static async getTeamTasks(filters, actor) {
-        this.requirePermission(actor, "tasks.team.read");
 
-        if (!this.isManager(actor)) {
-            throw new Error("You are not authorized to view team tasks.");
-        }
+static async getTeamTasks(filters, actor) {
+    this.requirePermission(actor, "tasks.team.read");
 
-return TaskModel.getTasks({
-    ...filters,
-    visibility: "team",
-});
+    const userId = this.getUserId(actor);
+
+    const elevatedUser = this.isManager(actor);
+
+    let employeeId = null;
+
+    // Normal employees should see only their assigned team tasks.
+    if (!elevatedUser) {
+        employeeId = await this.getEmployeeId(actor);
     }
+
+    return TaskModel.getTasks({
+        ...filters,
+        userId,
+        employeeId,
+        listType: "team",
+        isSuperAdmin: elevatedUser,
+    });
+}
+
 
     // ========================================================
     // 5. UPDATE TASK
     // ========================================================
 
-    static async updateTask(taskId, data, actor) {
-        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
 
-        const task = await this.requireTaskAccess(taskId, actor);
+static async updateTask(taskId, data, actor) {
+    this.requireAnyPermission(actor, [
+        "tasks.update",
+        "tasks.update_assigned"
+    ]);
 
-        await this.requireTaskEditAccess(task, actor);
+    const task = await this.requireTaskAccess(taskId, actor);
 
-        this.validateTaskData(data, true);
+    await this.requireTaskEditAccess(task, actor);
 
-        const userId = this.getUserId(actor);
+    if (data.status === "Completed") {
+        await this.validateCompletion(
+            task,
+            data.completion_remarks
+        );
+    }
 
-        const updated = await TaskModel.updateTask(
-            task.id,
-            data,
-            userId
+    this.validateTaskData(data, true);
+
+    const userId = this.getUserId(actor);
+
+    // Handle assignee changes only when assignee_ids is supplied.
+    if (
+        Object.prototype.hasOwnProperty.call(data, "assignee_ids")
+    ) {
+        const requestedIds = [
+            ...new Set(
+                data.assignee_ids.map((id) =>
+                    this.validateId(id, "Employee ID")
+                )
+            ),
+        ];
+
+        const resultingVisibility = this.normalizeVisibility(
+            data.visibility !== undefined
+                ? data.visibility
+                : task.visibility
         );
 
-        if (
-            Object.prototype.hasOwnProperty.call(data, "due_date") &&
-            updated.due_date
-        ) {
-            const assignees = await TaskModel.getAssignees(task.id);
+        const currentAssignees = await TaskModel.getAssignees(task.id);
 
-            const reminderUsers = new Set([
-                userId,
-                ...assignees.map((item) => Number(item.employee_id)),
-            ]);
+        const currentIds = currentAssignees
+            .map((item) => Number(item.employee_id))
+            .sort((a, b) => a - b);
 
-            await this.createTaskReminders(
-                task.id,
-                [...reminderUsers],
-                updated.due_date
-            );
+        const sortedRequestedIds = [...requestedIds].sort(
+            (a, b) => a - b
+        );
+
+        if (resultingVisibility === "private") {
+            const unchanged =
+                currentIds.length === sortedRequestedIds.length &&
+                currentIds.every(
+                    (id, index) => id === sortedRequestedIds[index]
+                );
+
+            if (!unchanged) {
+                throw new Error(
+                    "Private tasks cannot be manually assigned."
+                );
+            }
+
+            // Preserve existing Private task assignment rules.
+            delete data.assignee_ids;
+        } else {
+            this.requirePermission(actor, "tasks.assign");
+            data.assignee_ids = requestedIds;
         }
-
-        return updated;
     }
+
+    const updated = await TaskModel.updateTask(
+        task.id,
+        data,
+        userId
+    );
+
+    if (
+        Object.prototype.hasOwnProperty.call(data, "due_date") &&
+        updated.due_date
+    ) {
+        const assignees = await TaskModel.getAssignees(task.id);
+
+        const reminderUsers = new Set([
+            userId,
+            ...assignees.map((item) => Number(item.employee_id)),
+        ]);
+
+        await this.createTaskReminders(
+            task.id,
+            [...reminderUsers],
+            updated.due_date
+        );
+    }
+
+    return updated;
+}
+
 
     // ========================================================
     // 6. DELETE TASK
@@ -701,30 +802,26 @@ return TaskModel.getTasks({
     // 10. COMPLETION VALIDATION
     // ========================================================
 
-    static async validateCompletion(task, remarks) {
-        if (task.require_subtasks_completion) {
-            const subtasks = await TaskModel.getSubtasks(task.id);
+     static async validateCompletion(task, remarks) {
+        // Every subtask must be Completed before parent task completion
+        const subtasks = await TaskModel.getSubtasks(task.id);
 
-            const incomplete = subtasks.filter(
-                (item) =>
-                    item.is_required &&
-                    !item.is_completed
+        const incompleteSubtasks = subtasks.filter(
+            (subtask) => subtask.status !== "Completed"
+        );
+
+        if (incompleteSubtasks.length > 0) {
+            throw new Error(
+                `Cannot complete this task. Complete all subtasks first. ${incompleteSubtasks.length} subtask(s) are still incomplete.`
             );
-
-            if (incomplete.length > 0) {
-                throw new Error(
-                    "Complete all required subtasks before completing this task."
-                );
-            }
         }
 
+        // Preserve existing completion remarks validation
         if (
             task.require_completion_remarks &&
             !(remarks || task.completion_remarks || "").trim()
         ) {
-            throw new Error(
-                "Completion remarks are required."
-            );
+            throw new Error("Completion remarks are required.");
         }
     }
 
@@ -733,9 +830,14 @@ return TaskModel.getTasks({
     // ========================================================
 
     static async createSubtask(taskId, data, actor) {
-        this.requireAnyPermission(actor, ["tasks.update", "tasks.update_assigned"]);
+        this.requireAnyPermission(actor, [
+            "tasks.update",
+            "tasks.update_assigned"
+        ]);
 
-        const task = await this.requireTaskAccess(taskId, actor);
+        const id = this.validateId(taskId, "Task ID");
+
+        const task = await this.requireTaskAccess(id, actor);
 
         await this.requireTaskEditAccess(task, actor);
 
@@ -746,42 +848,125 @@ return TaskModel.getTasks({
             throw new Error("Subtask title is required.");
         }
 
+        const allowedPriorities = [
+            "Urgent",
+            "High",
+            "Medium",
+            "Low"
+        ];
+
+        const priority = data.priority || "Medium";
+
+        if (!allowedPriorities.includes(priority)) {
+            throw new Error("Invalid subtask priority.");
+        }
+
         return TaskModel.createSubtask(
             task.id,
-            data,
-            this.getUserId(actor)
-        );
-    }
-
-        static async updateSubtask(subtaskId, data, actor) {
-        this.requireAnyPermission(actor, [
-            "tasks.update",
-            "tasks.update_assigned"
-        ]);
-
-        const id = this.validateId(subtaskId, "Subtask ID");
-        const subtask = await TaskModel.getSubtaskById(id);
-
-        if (!subtask) {
-            throw new Error("Subtask not found.");
-        }
-
-        const task = await this.requireTaskAccess(subtask.task_id, actor);
-        await this.requireTaskEditAccess(task, actor);
-
-        if (typeof data.title !== "string" || !data.title.trim()) {
-            throw new Error("Subtask title is required.");
-        }
-
-        return TaskModel.updateSubtask(
-            id,
             {
                 title: data.title.trim(),
-                sort_order: data.sort_order ?? subtask.sort_order
+                description: data.description || null,
+                sort_order: data.sort_order ?? 0,
+                is_required: data.is_required ?? true,
+                priority,
             },
             this.getUserId(actor)
         );
     }
+
+static async updateSubtask(subtaskId, data, actor) {
+    this.requireAnyPermission(actor, [
+        "tasks.update",
+        "tasks.update_assigned"
+    ]);
+
+    const id = this.validateId(subtaskId, "Subtask ID");
+    const subtask = await TaskModel.getSubtaskById(id);
+
+    if (!subtask) {
+        throw new Error("Subtask not found.");
+    }
+
+    const task = await this.requireTaskAccess(subtask.task_id, actor);
+    await this.requireTaskEditAccess(task, actor);
+
+    const allowedStatuses = [
+        "To Do",
+        "In Progress",
+        "Completed",
+        "Cancelled",
+        "On Hold"
+    ];
+
+    const allowedPriorities = [
+        "Urgent",
+        "High",
+        "Medium",
+        "Low"
+    ];
+
+    if (
+        data.status !== undefined &&
+        !allowedStatuses.includes(data.status)
+    ) {
+        throw new Error("Invalid subtask status.");
+    }
+
+    if (
+        data.priority !== undefined &&
+        !allowedPriorities.includes(data.priority)
+    ) {
+        throw new Error("Invalid subtask priority.");
+    }
+
+    if (
+        data.title !== undefined &&
+        (typeof data.title !== "string" || !data.title.trim())
+    ) {
+        throw new Error("Subtask title is required.");
+    }
+
+    const updateData = {};
+
+    if (data.title !== undefined) {
+        updateData.title = data.title.trim();
+    }
+
+    if (data.description !== undefined) {
+        updateData.description = data.description;
+    }
+
+    if (data.sort_order !== undefined) {
+        updateData.sort_order = data.sort_order;
+    }
+
+    if (data.priority !== undefined) {
+        updateData.priority = data.priority;
+    }
+
+    if (data.status !== undefined) {
+        updateData.status = data.status;
+        updateData.is_completed = data.status === "Completed";
+        updateData.completed_by =
+            data.status === "Completed"
+                ? this.getUserId(actor)
+                : null;
+        updateData.completed_at =
+            data.status === "Completed"
+                ? new Date()
+                : null;
+    }
+
+    if (Object.keys(updateData).length === 0) {
+        throw new Error("No subtask fields provided for update.");
+    }
+
+    return TaskModel.updateSubtask(
+        id,
+        updateData,
+        this.getUserId(actor)
+    );
+}
 
     static async deleteSubtask(subtaskId, actor) {
         this.requireAnyPermission(actor, [
