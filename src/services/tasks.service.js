@@ -1393,40 +1393,58 @@ return TaskModel.getDashboardSummary({
     // ========================================================
     // 21. REPORTS
     // ========================================================
+static async getEmployeeReport(actor) {
+    this.requirePermission(actor, "tasks.reports.read");
 
-    static async getEmployeeReport(actor) {
-        this.requirePermission(actor, "tasks.reports.read");
-
-        if (!this.isManager(actor)) {
-            throw new Error("You are not authorized to access team reports.");
-        }
-
+    // SUPER_ADMIN can view all employees' reports.
+    if (this.isSuperAdmin(actor)) {
         return TaskModel.getEmployeeTaskReport();
     }
 
-    static async getPriorityReport(actor) {
-        this.requirePermission(actor, "tasks.reports.read");
+    // Normal employee can view only their own report.
+    const employeeId = await this.getEmployeeId(actor);
 
-        if (!this.isManager(actor)) {
-            throw new Error("You are not authorized to access team reports.");
-        }
+    return TaskModel.getEmployeeTaskReport(employeeId);
+}
 
+static async getPriorityReport(actor) {
+    this.requirePermission(actor, "tasks.reports.read");
+
+    // SUPER_ADMIN can view all priorities.
+    if (this.isSuperAdmin(actor)) {
         return TaskModel.getPriorityReport();
     }
 
-    static async getTaskReportData(filters, actor) {
-        this.requirePermission(actor, "tasks.reports.read");
+    // Normal employee can view only their assigned tasks' priorities.
+    const employeeId = await this.getEmployeeId(actor);
 
-        if (!this.isManager(actor)) {
-            throw new Error("You are not authorized to access team reports.");
-        }
+    return TaskModel.getPriorityReport(employeeId);
+}
 
+static async getTaskReportData(filters, actor) {
+    this.requirePermission(actor, "tasks.reports.read");
+
+    // SUPER_ADMIN can see all employees' tasks.
+    if (this.isSuperAdmin(actor)) {
         return TaskModel.getTasks({
             ...filters,
             limit: 10000,
             offset: 0,
         });
     }
+
+    // Resolve logged-in employee from authenticated identity.
+    const employeeId = await this.getEmployeeId(actor);
+
+    // Employee can see only tasks assigned to them.
+    return TaskModel.getTasks({
+        ...filters,
+        employeeId,
+        listType: "team",
+        limit: 10000,
+        offset: 0,
+    });
+}
 
     // ========================================================
     // 22. RECURRING TASK RULES

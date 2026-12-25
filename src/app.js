@@ -6,6 +6,7 @@ const { getConfig } = require("./config/env");
 const config = getConfig();
 const pool = require("./config/db");
 const fieldTrackingService = require("./services/field-tracking.service");
+const dailyTaskReviewService = require("./services/daily-task-review.service");
 const createApiRoutes = require("./routes");
 const ApiResponse = require("./utils/ApiResponse");
 const notFoundMiddleware = require("./middlewares/not-found.middleware");
@@ -126,6 +127,8 @@ async function start() {
   await pool.query("SELECT 1");
   const stopExpiryCleanup = await fieldTrackingService.startSessionExpiryJob();
   const stopHeartbeatMonitor = fieldTrackingService.startTrackingHeartbeatJob();
+  const stopDailyTaskReview =
+  dailyTaskReviewService.startDailyTaskReviewJob();
   const server = app.listen(config.port, () => {
   });
 
@@ -133,6 +136,7 @@ async function start() {
     stopExpiryCleanup();
     stopHeartbeatMonitor();
     server.close(async () => {
+      stopDailyTaskReview();
       await pool.end();
       process.exitCode = 0;
     });

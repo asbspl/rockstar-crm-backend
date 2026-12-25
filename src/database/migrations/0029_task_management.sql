@@ -681,6 +681,30 @@ BEFORE UPDATE ON public.task_comments
 FOR EACH ROW
 EXECUTE FUNCTION public.update_task_management_updated_at();
 
+CREATE TABLE IF NOT EXISTS public.task_daily_review_runs (
+    review_date DATE PRIMARY KEY,
+
+    user_id BIGINT NOT NULL,
+
+    task_id BIGINT NULL,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'pending'
+        CHECK (
+            status IN ('pending', 'processing', 'completed', 'failed')
+        ),
+
+    locked_until TIMESTAMPTZ NULL,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT fk_daily_review_task
+        FOREIGN KEY (task_id)
+        REFERENCES public.tasks(id)
+        ON DELETE SET NULL
+);
+
 
 COMMIT;
 
