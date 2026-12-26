@@ -76,6 +76,7 @@ async function ensureRequiredPermissions() {
     { key: "tasks.update_assigned", name: "Update Assigned Tasks" },
     { key: "tasks.manage_recurring", name: "Manage Recurring Tasks" },
     { key: "tasks.manage_reminders", name: "Manage Task Reminders" },
+    { key: "tasks.daily_review.receive", name: "Daily Employee Task Checking" },
   ];
 
   for (const permission of requiredPermissions) {

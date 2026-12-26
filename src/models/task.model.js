@@ -253,6 +253,7 @@ creator.full_name AS creator_name,
             userId,
             employeeId,
             listType,
+            isAdmin = false,
             isSuperAdmin = false,
             visibility,
             status,
@@ -262,8 +263,9 @@ creator.full_name AS creator_name,
             relatedId,
             search,
             startDate,
-            endDate,
-            overdue,
+endDate,
+endDateExclusive,
+overdue,
             limit = 50,
             offset = 0,
         } = filters;
@@ -292,19 +294,40 @@ creator.full_name AS creator_name,
 
         // =========================================
         // MY TASKS
+        // Only tasks created by logged-in user
         // =========================================
         if (listType === "my") {
             addCondition(
                 `
             t.created_by = ?
             AND LOWER(t.visibility) = 'private'
+            AND (
+                NOT EXISTS (
+                    SELECT 1
+                    FROM public.task_assignees ta
+                    WHERE ta.task_id = t.id
+                      AND ta.is_active = TRUE
+                )
+                OR (
+                    ? = TRUE
+                    AND EXISTS (
+                        SELECT 1
+                        FROM public.task_assignees ta
+                        WHERE ta.task_id = t.id
+                          AND ta.employee_id = ?
+                          AND ta.is_active = TRUE
+                    )
+                )
+            )
             `,
-                userId
+                userId,
+                filters.allowOwnPrivateAssignment === true,
+                employeeId || null
             );
         }
-
         // =========================================
         // SUPER ADMIN TEAM TASKS
+        // All Team tasks + visible Private tasks
         // =========================================
         else if (listType === "team" && isSuperAdmin) {
             addCondition(
@@ -314,61 +337,88 @@ creator.full_name AS creator_name,
 
                 OR
 
-                (
-                    LOWER(t.visibility) = 'private'
-                    AND
-                    (
-                        t.created_by <> ?
-
-                        OR EXISTS (
-                            SELECT 1
-                            FROM public.task_assignees ta
-                            WHERE ta.task_id = t.id
-                              AND ta.is_active = TRUE
-                        )
-                    )
-                )
+(
+    LOWER(t.visibility) = 'private'
+    AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_roles ur
+        JOIN public.roles r
+            ON r.id = ur.role_id
+        WHERE ur.user_id = t.created_by
+          AND r.is_active = TRUE
+          AND r.code = 'SUPER_ADMIN'
+    )
+)
             )
             `,
-                userId
+
             );
         }
 
+        // =========================================
+        // ADMIN TEAM TASKS
+        // All Team tasks + Employee-created Private
+        // =========================================
+
+        else if (listType === "team" && isAdmin) {
+            addCondition(
+                `
+            (
+                LOWER(t.visibility) = 'team'
+
+                OR
+
+                (
+                    LOWER(t.visibility) = 'private'
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.user_roles ur
+                        JOIN public.roles r
+                            ON r.id = ur.role_id
+                        WHERE ur.user_id = t.created_by
+                          AND r.is_active = TRUE
+                          AND r.code IN ('ADMIN', 'SUPER_ADMIN')
+                    )
+                )
+            )
+            `
+            );
+        }
+
+        // =========================================
+        // EMPLOYEE TEAM TASKS
+        // Only Team tasks assigned to employee
+        // =========================================
+        else if (listType === "team" && employeeId) {
+            addCondition(
+                `
+            LOWER(t.visibility) = 'team'
+            AND EXISTS (
+                SELECT 1
+                FROM public.task_assignees ta
+                WHERE ta.task_id = t.id
+                  AND ta.employee_id = ?
+                  AND ta.is_active = TRUE
+            )
+            `,
+                employeeId
+            );
+        }
         // =========================================
         // EMPLOYEE TEAM TASKS
         // =========================================
         else if (listType === "team" && employeeId) {
             addCondition(
                 `
-            (
-                (
-                    LOWER(t.visibility) = 'team'
-                    AND EXISTS (
-                        SELECT 1
-                        FROM public.task_assignees ta
-                        WHERE ta.task_id = t.id
-                          AND ta.employee_id = ?
-                          AND ta.is_active = TRUE
-                    )
-                )
-
-                OR
-
-                (
-                    LOWER(t.visibility) = 'private'
-                    AND t.created_by <> ?
-                    AND EXISTS (
-                        SELECT 1
-                        FROM public.task_assignees ta
-                        WHERE ta.task_id = t.id
-                          AND ta.employee_id = ?
-                          AND ta.is_active = TRUE
-                    )
-                )
+            LOWER(t.visibility) = 'team'
+            AND EXISTS (
+                SELECT 1
+                FROM public.task_assignees ta
+                WHERE ta.task_id = t.id
+                  AND ta.employee_id = ?
+                  AND ta.is_active = TRUE
             )
             `,
-                employeeId,
-                userId,
                 employeeId
             );
         }
@@ -409,9 +459,11 @@ creator.full_name AS creator_name,
             addCondition("t.due_date >= ?", startDate);
         }
 
-        if (endDate) {
-            addCondition("t.due_date <= ?", endDate);
-        }
+if (endDateExclusive) {
+    addCondition("t.due_date < ?", endDateExclusive);
+} else if (endDate) {
+    addCondition("t.due_date <= ?", endDate);
+}
 
         if (overdue === true || overdue === "true") {
             conditions.push(`
@@ -464,7 +516,7 @@ creator.full_name AS creator_name,
                 '[]'::JSON
             ) AS assignees,
 
-            (
+                      (
                 SELECT COUNT(*)::INTEGER
                 FROM public.task_subtasks ts
                 WHERE ts.task_id = t.id
@@ -474,7 +526,7 @@ creator.full_name AS creator_name,
                 SELECT COUNT(*)::INTEGER
                 FROM public.task_subtasks ts
                 WHERE ts.task_id = t.id
-                  AND ts.status = 'Completed'
+                  AND ts.is_completed = TRUE
             ) AS completed_subtasks
 
         FROM public.tasks t
@@ -509,97 +561,97 @@ creator.full_name AS creator_name,
     // ========================================================
 
 
-async updateTask(taskId, data, userId) {
-    const allowedFields = [
-        "title",
-        "description",
-        "priority",
-        "status",
-        "visibility",
-        "list_id",
-        "start_date",
-        "due_date",
-        "related_type",
-        "related_id",
-        "require_subtasks_completion",
-        "require_completion_remarks",
-        "completion_remarks",
-        "review_status",
-        "reviewed_by",
-        "reviewed_at",
-        "review_remarks",
-    ];
+    async updateTask(taskId, data, userId) {
+        const allowedFields = [
+            "title",
+            "description",
+            "priority",
+            "status",
+            "visibility",
+            "list_id",
+            "start_date",
+            "due_date",
+            "related_type",
+            "related_id",
+            "require_subtasks_completion",
+            "require_completion_remarks",
+            "completion_remarks",
+            "review_status",
+            "reviewed_by",
+            "reviewed_at",
+            "review_remarks",
+        ];
 
-    const hasAssigneeUpdate =
-        Object.prototype.hasOwnProperty.call(data, "assignee_ids");
+        const hasAssigneeUpdate =
+            Object.prototype.hasOwnProperty.call(data, "assignee_ids");
 
-    return this.transaction(async (client) => {
-        const existing = await client.query(
-            `
+        return this.transaction(async (client) => {
+            const existing = await client.query(
+                `
             SELECT *
             FROM public.tasks
             WHERE id = $1
               AND is_deleted = FALSE
             FOR UPDATE
             `,
-            [taskId]
-        );
+                [taskId]
+            );
 
-        if (!existing.rows.length) {
-            return null;
-        }
-
-        const oldTask = existing.rows[0];
-
-        const fields = [];
-        const values = [];
-
-        for (const field of allowedFields) {
-            if (Object.prototype.hasOwnProperty.call(data, field)) {
-                values.push(data[field]);
-
-                fields.push(
-                    `${field} = $${values.length}`
-                );
-            }
-        }
-
-        let newTask = oldTask;
-
-        // Update main task fields when supplied.
-        if (fields.length > 0) {
-            if (data.status === "Completed") {
-                values.push(new Date());
-                fields.push(`completed_at = $${values.length}`);
-            } else if (
-                data.status &&
-                data.status !== "Completed"
-            ) {
-                fields.push("completed_at = NULL");
+            if (!existing.rows.length) {
+                return null;
             }
 
-            values.push(taskId);
+            const oldTask = existing.rows[0];
 
-            const updated = await client.query(
-                `
+            const fields = [];
+            const values = [];
+
+            for (const field of allowedFields) {
+                if (Object.prototype.hasOwnProperty.call(data, field)) {
+                    values.push(data[field]);
+
+                    fields.push(
+                        `${field} = $${values.length}`
+                    );
+                }
+            }
+
+            let newTask = oldTask;
+
+            // Update main task fields when supplied.
+            if (fields.length > 0) {
+                if (data.status === "Completed") {
+                    values.push(new Date());
+                    fields.push(`completed_at = $${values.length}`);
+                } else if (
+                    data.status &&
+                    data.status !== "Completed"
+                ) {
+                    fields.push("completed_at = NULL");
+                }
+
+                values.push(taskId);
+
+                const updated = await client.query(
+                    `
                 UPDATE public.tasks
                 SET ${fields.join(", ")}
                 WHERE id = $${values.length}
                 RETURNING *
                 `,
-                values
-            );
+                    values
+                );
 
-            newTask = updated.rows[0];
+                newTask = updated.rows[0];
 
-            // Record changed task fields.
-            for (const field of allowedFields) {
-                if (
-                    Object.prototype.hasOwnProperty.call(data, field) &&
-                    oldTask[field] !== data[field]
-                ) {
-                    await client.query(
-                        `
+                // Record changed task fields.
+                for (const field of allowedFields) {
+                    if (
+                        Object.prototype.hasOwnProperty.call(data, field) &&
+                        oldTask[field] !== data[field]
+                    ) {
+                        await client.query(
+                            `
                         INSERT INTO public.task_activity_logs (
                             task_id,
                             user_id,
@@ -610,72 +662,72 @@ async updateTask(taskId, data, userId) {
                         )
                         VALUES ($1, $2, 'updated', $3, $4, $5)
                         `,
-                        [
-                            taskId,
-                            userId,
-                            field,
-                            oldTask[field] == null
-                                ? null
-                                : String(oldTask[field]),
-                            data[field] == null
-                                ? null
-                                : String(data[field]),
-                        ]
-                    );
+                            [
+                                taskId,
+                                userId,
+                                field,
+                                oldTask[field] == null
+                                    ? null
+                                    : String(oldTask[field]),
+                                data[field] == null
+                                    ? null
+                                    : String(data[field]),
+                            ]
+                        );
+                    }
                 }
             }
-        }
 
-        // Synchronize active assignees.
-        if (hasAssigneeUpdate) {
-            const requestedIds = [
-                ...new Set(data.assignee_ids.map(Number))
-            ];
+            // Synchronize active assignees.
+            if (hasAssigneeUpdate) {
+                const requestedIds = [
+                    ...new Set(data.assignee_ids.map(Number))
+                ];
 
-            const currentResult = await client.query(
-                `
+                const currentResult = await client.query(
+                    `
                 SELECT employee_id
                 FROM public.task_assignees
                 WHERE task_id = $1
                   AND is_active = TRUE
                 FOR UPDATE
                 `,
-                [taskId]
-            );
+                    [taskId]
+                );
 
-            const currentIds = currentResult.rows.map(
-                (row) => Number(row.employee_id)
-            );
+                const currentIds = currentResult.rows.map(
+                    (row) => Number(row.employee_id)
+                );
 
-            const requestedSet = new Set(requestedIds);
-            const currentSet = new Set(currentIds);
+                const requestedSet = new Set(requestedIds);
+                const currentSet = new Set(currentIds);
 
-            const removedIds = currentIds.filter(
-                (id) => !requestedSet.has(id)
-            );
+                const removedIds = currentIds.filter(
+                    (id) => !requestedSet.has(id)
+                );
 
-            const addedIds = requestedIds.filter(
-                (id) => !currentSet.has(id)
-            );
+                const addedIds = requestedIds.filter(
+                    (id) => !currentSet.has(id)
+                );
 
-            // Deactivate removed employees; preserve history.
-            if (removedIds.length > 0) {
-                await client.query(
-                    `
+                // Deactivate removed employees; preserve history.
+                if (removedIds.length > 0) {
+                    await client.query(
+                        `
                     UPDATE public.task_assignees
                     SET is_active = FALSE
                     WHERE task_id = $1
                       AND employee_id = ANY($2::bigint[])
                       AND is_active = TRUE
                     `,
-                    [taskId, removedIds]
-                );
-            }
+                        [taskId, removedIds]
+                    );
+                }
 
-            // Add new employees or reactivate previous assignments.
-            for (const employeeId of addedIds) {
-                await client.query(
-                    `
+                // Add new employees or reactivate previous assignments.
+                for (const employeeId of addedIds) {
+                    await client.query(
+                        `
                     INSERT INTO public.task_assignees (
                         task_id,
                         employee_id,
@@ -688,11 +740,11 @@ async updateTask(taskId, data, userId) {
                         assigned_by = EXCLUDED.assigned_by,
                         assigned_at = NOW()
                     `,
-                    [taskId, employeeId, userId]
-                );
+                        [taskId, employeeId, userId]
+                    );
 
-                await client.query(
-                    `
+                    await client.query(
+                        `
                     INSERT INTO public.task_notifications (
                         user_id,
                         task_id,
@@ -708,28 +760,28 @@ async updateTask(taskId, data, userId) {
                         'A task has been assigned to you.'
                     )
                     `,
-                    [employeeId, taskId]
-                );
-            }
-
-            // Record assignment activity only when something changed.
-            if (addedIds.length > 0 || removedIds.length > 0) {
-                const descriptions = [];
-
-                if (addedIds.length > 0) {
-                    descriptions.push(
-                        `Added employees: ${addedIds.join(", ")}`
+                        [employeeId, taskId]
                     );
                 }
 
-                if (removedIds.length > 0) {
-                    descriptions.push(
-                        `Removed employees: ${removedIds.join(", ")}`
-                    );
-                }
+                // Record assignment activity only when something changed.
+                if (addedIds.length > 0 || removedIds.length > 0) {
+                    const descriptions = [];
 
-                await client.query(
-                    `
+                    if (addedIds.length > 0) {
+                        descriptions.push(
+                            `Added employees: ${addedIds.join(", ")}`
+                        );
+                    }
+
+                    if (removedIds.length > 0) {
+                        descriptions.push(
+                            `Removed employees: ${removedIds.join(", ")}`
+                        );
+                    }
+
+                    await client.query(
+                        `
                     INSERT INTO public.task_activity_logs (
                         task_id,
                         user_id,
@@ -738,18 +790,18 @@ async updateTask(taskId, data, userId) {
                     )
                     VALUES ($1, $2, 'reassigned', $3)
                     `,
-                    [
-                        taskId,
-                        userId,
-                        descriptions.join("; ")
-                    ]
-                );
+                        [
+                            taskId,
+                            userId,
+                            descriptions.join("; ")
+                        ]
+                    );
+                }
             }
-        }
 
-        return newTask;
-    });
-},
+            return newTask;
+        });
+    },
 
 
     // ========================================================
@@ -1038,62 +1090,62 @@ async updateTask(taskId, data, userId) {
     // 11. UPDATE SUBTASK
     // ========================================================
 
-async updateSubtask(subtaskId, data, userId) {
-    if (
-        Object.prototype.hasOwnProperty.call(data, "priority") &&
-        !["Urgent", "High", "Medium", "Low"].includes(data.priority)
-    ) {
-        throw new Error("Invalid subtask priority.");
-    }
+    async updateSubtask(subtaskId, data, userId) {
+        if (
+            Object.prototype.hasOwnProperty.call(data, "priority") &&
+            !["Urgent", "High", "Medium", "Low"].includes(data.priority)
+        ) {
+            throw new Error("Invalid subtask priority.");
+        }
 
-    return this.transaction(async (client) => {
-        const allowedFields = [
-            "title",
-            "description",
-            "sort_order",
-            "is_required",
-            "priority",
-            "status",
-            "is_completed",
-            "completed_by",
-            "completed_at"
-        ];
+        return this.transaction(async (client) => {
+            const allowedFields = [
+                "title",
+                "description",
+                "sort_order",
+                "is_required",
+                "priority",
+                "status",
+                "is_completed",
+                "completed_by",
+                "completed_at"
+            ];
 
-        const fields = [];
-        const values = [];
+            const fields = [];
+            const values = [];
 
-        for (const field of allowedFields) {
-            if (Object.prototype.hasOwnProperty.call(data, field)) {
-                values.push(data[field]);
-                fields.push(`${field} = $${values.length}`);
+            for (const field of allowedFields) {
+                if (Object.prototype.hasOwnProperty.call(data, field)) {
+                    values.push(data[field]);
+                    fields.push(`${field} = $${values.length}`);
+                }
             }
-        }
 
-        if (!fields.length) {
-            return null;
-        }
+            if (!fields.length) {
+                return null;
+            }
 
-        values.push(subtaskId);
+            values.push(subtaskId);
 
-        const result = await client.query(
-            `
+            const result = await client.query(
+                `
             UPDATE public.task_subtasks
             SET ${fields.join(", ")}
             WHERE id = $${values.length}
             RETURNING *
             `,
-            values
-        );
+                values
+            );
 
-        if (!result.rows.length) {
-            return null;
-        }
+            if (!result.rows.length) {
+                return null;
+            }
 
-        const subtask = result.rows[0];
+            const subtask = result.rows[0];
 
-        if (data.status !== undefined) {
-            const progressResult = await client.query(
-                `
+            if (data.status !== undefined) {
+                const progressResult = await client.query(
+                    `
                 SELECT
                     COUNT(*)::INTEGER AS total,
                     COUNT(*) FILTER (
@@ -1102,20 +1154,20 @@ async updateSubtask(subtaskId, data, userId) {
                 FROM public.task_subtasks
                 WHERE task_id = $1
                 `,
-                [subtask.task_id]
-            );
+                    [subtask.task_id]
+                );
 
-            const total = progressResult.rows[0].total;
-            const completed = progressResult.rows[0].completed;
+                const total = progressResult.rows[0].total;
+                const completed = progressResult.rows[0].completed;
 
-            if (total > 0) {
-                const parentStatus =
-                    total === completed
-                        ? "Completed"
-                        : "In Progress";
+                if (total > 0) {
+                    const parentStatus =
+                        total === completed
+                            ? "Completed"
+                            : "In Progress";
 
-await client.query(
-    `
+                    await client.query(
+                        `
     UPDATE public.tasks
     SET
         status = $1,
@@ -1127,16 +1179,16 @@ await client.query(
     WHERE id = $3
       AND is_deleted = FALSE
     `,
-    [
-        parentStatus,
-        parentStatus === "Completed",
-        subtask.task_id
-    ]
-);
-            }
+                        [
+                            parentStatus,
+                            parentStatus === "Completed",
+                            subtask.task_id
+                        ]
+                    );
+                }
 
-            await client.query(
-                `
+                await client.query(
+                    `
                 INSERT INTO public.task_activity_logs (
                     task_id,
                     user_id,
@@ -1145,17 +1197,17 @@ await client.query(
                 )
                 VALUES ($1, $2, 'subtask_updated', $3)
                 `,
-                [
-                    subtask.task_id,
-                    userId,
-                    `Subtask status changed to ${data.status}`
-                ]
-            );
-        }
+                    [
+                        subtask.task_id,
+                        userId,
+                        `Subtask status changed to ${data.status}`
+                    ]
+                );
+            }
 
-        return subtask;
-    });
-},
+            return subtask;
+        });
+    },
 
     // ========================================================
     // 12. COMPLETE / UNCOMPLETE SUBTASK
@@ -1192,7 +1244,7 @@ await client.query(
 
             const subtask = result.rows[0];
 
-                        // Sync parent task status based on ALL subtasks
+            // Sync parent task status based on ALL subtasks
             const progressResult = await client.query(
                 `
                 SELECT
@@ -1213,8 +1265,8 @@ await client.query(
                 const parentStatus =
                     total === completed ? "Completed" : "In Progress";
 
-await client.query(
-    `
+                await client.query(
+                    `
     UPDATE public.tasks
     SET
         status = $1,
@@ -1226,12 +1278,12 @@ await client.query(
     WHERE id = $2
       AND is_deleted = FALSE
     `,
-    [
-        parentStatus,
-        subtask.task_id,
-        parentStatus === "Completed"
-    ]
-);
+                    [
+                        parentStatus,
+                        subtask.task_id,
+                        parentStatus === "Completed"
+                    ]
+                );
             }
 
             await client.query(
@@ -1820,7 +1872,7 @@ await client.query(
     // ========================================================
 
 
-  
+
     async reviewTask(data) {
         return this.transaction(async (client) => {
             const result = await client.query(

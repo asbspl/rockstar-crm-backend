@@ -14,6 +14,7 @@ const errorMiddleware = require("./middlewares/error.middleware");
 const cookieParser = require("cookie-parser");
 const createAuthMiddleware = require("./middlewares/auth.middleware");
 const { auditContextMiddleware } = require("./services/audit-context");
+const userModel = require("./models/user.model");
 
 const app = express();
 app.use(cookieParser());
@@ -127,6 +128,7 @@ async function start() {
   await pool.query("SELECT 1");
   const stopExpiryCleanup = await fieldTrackingService.startSessionExpiryJob();
   const stopHeartbeatMonitor = fieldTrackingService.startTrackingHeartbeatJob();
+  await userModel.ensureRequiredPermissions();
   const stopDailyTaskReview =
   dailyTaskReviewService.startDailyTaskReviewJob();
   const server = app.listen(config.port, () => {

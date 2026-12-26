@@ -681,29 +681,25 @@ BEFORE UPDATE ON public.task_comments
 FOR EACH ROW
 EXECUTE FUNCTION public.update_task_management_updated_at();
 
+
 CREATE TABLE IF NOT EXISTS public.task_daily_review_runs (
-    review_date DATE PRIMARY KEY,
-
-    user_id BIGINT NOT NULL,
-
-    task_id BIGINT NULL,
-
+    id BIGSERIAL PRIMARY KEY,
+    review_date DATE NOT NULL,
+    user_id BIGINT NOT NULL REFERENCES public.users(id),
+    task_id BIGINT REFERENCES public.tasks(id) ON DELETE SET NULL,
     status VARCHAR(20) NOT NULL DEFAULT 'pending'
-        CHECK (
-            status IN ('pending', 'processing', 'completed', 'failed')
-        ),
-
-    locked_until TIMESTAMPTZ NULL,
-
+        CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+    locked_until TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
-    CONSTRAINT fk_daily_review_task
-        FOREIGN KEY (task_id)
-        REFERENCES public.tasks(id)
-        ON DELETE SET NULL
+    CONSTRAINT uq_task_daily_review_date_user
+        UNIQUE (review_date, user_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_task_daily_review_user_date
+ON public.task_daily_review_runs(user_id, review_date);
+
 
 
 COMMIT;

@@ -304,62 +304,98 @@ static isSuperAdmin(actor) {
     // TASK ACCESS CONTROL
     // ========================================================
 
-    static async canViewTask(task, actor) {
-        if (!task) {
-            return false;
-        }
+static async canViewTask(task, actor) {
+    if (!task) {
+        return false;
+    }
 
-        const userId = this.getUserId(actor);
+    const userId = this.getUserId(actor);
+    const roles = this.getRoles(actor);
 
-        const employeeId = Number(
-            actor?.employeeId ||
-            actor?.employee_id ||
-            actor?.user?.employee_id ||
-            actor?.user?.employeeId ||
-            0
+    const isSuperAdmin = roles.includes("SUPER_ADMIN");
+    const isAdmin = roles.includes("ADMIN");
+
+    const employeeId = Number(
+        actor?.employeeId ||
+        actor?.employee_id ||
+        actor?.user?.employee_id ||
+        actor?.user?.employeeId ||
+        0
+    );
+
+    const visibility = String(task.visibility || "").toLowerCase();
+
+    // Creator can always view own task.
+    if (Number(task.created_by) === userId) {
+        return true;
+    }
+
+    // =========================================
+    // PRIVATE TASK ACCESS
+    // =========================================
+    if (visibility === "private") {
+        const creatorRolesResult = await pool.query(
+            `
+            SELECT DISTINCT r.code
+            FROM public.user_roles ur
+            JOIN public.roles r
+                ON r.id = ur.role_id
+            WHERE ur.user_id = $1
+              AND r.is_active = TRUE
+            `,
+            [task.created_by]
         );
 
-        if (this.isAdmin(actor)) {
+        const creatorRoles = creatorRolesResult.rows.map(
+            (row) => String(row.code).toUpperCase()
+        );
+
+        const creatorIsSuperAdmin =
+            creatorRoles.includes("SUPER_ADMIN");
+
+        const creatorIsAdmin =
+            creatorRoles.includes("ADMIN") ||
+            creatorIsSuperAdmin;
+
+        if (isSuperAdmin) {
+            return !creatorIsSuperAdmin;
+        }
+
+        if (isAdmin) {
+            return !creatorIsAdmin;
+        }
+
+        // Employee can view only own Private task.
+        return false;
+    }
+
+    // =========================================
+    // TEAM TASK ACCESS
+    // =========================================
+    if (visibility === "team") {
+
+        // Admin and Super Admin can view all Team tasks.
+        if (isAdmin || isSuperAdmin) {
             return true;
         }
 
-        // Creator can view own task.
-        if (Number(task.created_by) === userId) {
+        // Preserve Manager's existing Team-task access.
+        if (this.isManager(actor)) {
             return true;
         }
 
-        // Private tasks are visible only to creator and assignees.
-        if (task.visibility === "private") {
-            if (!employeeId) {
-                return false;
-            }
-
+        // Employee can view only assigned Team tasks.
+        if (employeeId) {
             const assignees = await TaskModel.getAssignees(task.id);
 
             return assignees.some(
                 (item) => Number(item.employee_id) === employeeId
             );
         }
-
-        // Assigned employee can view task.
-        if (employeeId) {
-            const assignees = await TaskModel.getAssignees(task.id);
-
-            if (
-                assignees.some(
-                    (item) => Number(item.employee_id) === employeeId
-                )
-            ) {
-                return true;
-            }
-        }
-
-        // Manager can view team-visible tasks.
-        return (
-            task.visibility === "team" &&
-            this.isManager(actor)
-        );
     }
+
+    return false;
+}
 
     static async requireTaskAccess(taskId, actor) {
         const id = this.validateId(taskId, "Task ID");
@@ -553,36 +589,46 @@ static async createTask(data, actor) {
     // 3. MY TASKS
     // ========================================================
 
-
 static async getMyTasks(filters, actor) {
     this.requirePermission(actor, "tasks.read");
 
     const userId = this.getUserId(actor);
+    const isAdmin = this.isAdmin(actor);
+
+    let employeeId = null;
+
+    // Employee-created Private task is automatically assigned
+    // to the creator, so allow that assignment in My Tasks.
+    if (!isAdmin) {
+        employeeId = await this.getEmployeeId(actor);
+    }
 
     return TaskModel.getTasks({
         ...filters,
         userId,
+        employeeId,
+        allowOwnPrivateAssignment: !isAdmin,
         listType: "my",
+        isAdmin,
+        isSuperAdmin: this.isSuperAdmin(actor),
     });
 }
-
-
     // ========================================================
     // 4. TEAM TASKS
     // ========================================================
-
 
 static async getTeamTasks(filters, actor) {
     this.requirePermission(actor, "tasks.team.read");
 
     const userId = this.getUserId(actor);
 
-    const elevatedUser = this.isManager(actor);
+    const isAdmin = this.isAdmin(actor);
+    const isSuperAdmin = this.isSuperAdmin(actor);
 
     let employeeId = null;
 
-    // Normal employees should see only their assigned team tasks.
-    if (!elevatedUser) {
+    // Non-admin users need employee mapping for assigned Team tasks.
+    if (!isAdmin) {
         employeeId = await this.getEmployeeId(actor);
     }
 
@@ -591,10 +637,10 @@ static async getTeamTasks(filters, actor) {
         userId,
         employeeId,
         listType: "team",
-        isSuperAdmin: elevatedUser,
+        isAdmin,
+        isSuperAdmin,
     });
 }
-
 
     // ========================================================
     // 5. UPDATE TASK
@@ -1335,40 +1381,161 @@ if (data.visibility !== undefined && data.visibility !== null) {
     // 19. CALENDAR
     // ========================================================
 
-    static async getCalendarTasks(startDate, endDate, actor) {
-        this.requirePermission(actor, "tasks.read");
 
-        if (!startDate || !endDate) {
-            throw new Error("Calendar start and end dates are required.");
-        }
+static async getCalendarTasks(startDate, endDate, actor) {
+    this.requirePermission(actor, "tasks.read");
 
-        const start = new Date(startDate);
-        const end = new Date(endDate);
-
-        if (
-            Number.isNaN(start.getTime()) ||
-            Number.isNaN(end.getTime()) ||
-            end <= start
-        ) {
-            throw new Error("Invalid calendar date range.");
-        }
-
-        if (this.isManager(actor)) {
-            this.requirePermission(actor, "tasks.team.read");
-
-            return TaskModel.getTasks({
-                startDate,
-                endDate,
-            });
-        }
-const employeeId = await this.getEmployeeId(actor);
-
-return TaskModel.getCalendarTasks(
-    startDate,
-    endDate,
-    employeeId
-);
+    if (!startDate || !endDate) {
+        throw new Error("Calendar start and end dates are required.");
     }
+
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+
+    if (
+        Number.isNaN(start.getTime()) ||
+        Number.isNaN(end.getTime()) ||
+        end < start
+    ) {
+        throw new Error("Invalid calendar date range.");
+    }
+
+    const userId = this.getUserId(actor);
+    const isAdmin = this.isAdmin(actor);
+    const isSuperAdmin = this.isSuperAdmin(actor);
+
+    let employeeId = null;
+
+    if (!isAdmin) {
+        employeeId = await this.getEmployeeId(actor);
+    }
+
+    // Existing My Tasks / Team Tasks visibility rules reuse.
+    // Date filter intentionally pass karat nahi.
+    const fetchAllTasks = async (filters) => {
+        const allTasks = [];
+        let offset = 0;
+        const limit = 200;
+
+        while (true) {
+            const batch = await TaskModel.getTasks({
+                ...filters,
+                limit,
+                offset,
+            });
+
+            if (!Array.isArray(batch) || batch.length === 0) {
+                break;
+            }
+
+            allTasks.push(...batch);
+
+            offset += batch.length;
+
+            if (batch.length < limit) {
+                break;
+            }
+        }
+
+        return allTasks;
+    };
+
+    const myTasks = await fetchAllTasks({
+        userId,
+        employeeId,
+        allowOwnPrivateAssignment: !isAdmin,
+        listType: "my",
+        isAdmin,
+        isSuperAdmin,
+    });
+
+    let teamTasks = [];
+
+    if (this.hasPermission(actor, "tasks.team.read") || isAdmin) {
+        teamTasks = await fetchAllTasks({
+            userId,
+            employeeId,
+            listType: "team",
+            isAdmin,
+            isSuperAdmin,
+        });
+    }
+
+    // Duplicate tasks remove.
+    const uniqueTasks = new Map();
+
+    [...myTasks, ...teamTasks].forEach((task) => {
+        uniqueTasks.set(Number(task.id), task);
+    });
+
+    const calendarTasks = [];
+
+    for (const task of uniqueTasks.values()) {
+        // Completed parent task saglya employees sathi hide.
+        if (
+            task.status === "Completed" ||
+            task.completed_at
+        ) {
+            continue;
+        }
+
+        if (!task.due_date) {
+            continue;
+        }
+
+        const assignees = Array.isArray(task.assignees)
+            ? task.assignees
+            : [];
+
+        let assignmentDate = null;
+
+        if (employeeId) {
+            // Employee la tyachya swatachya assignment date pasun task disel.
+            const ownAssignment = assignees.find(
+                (assignee) =>
+                    Number(assignee.employee_id) === Number(employeeId) &&
+                    assignee.is_active !== false
+            );
+
+            assignmentDate = ownAssignment?.assigned_at || null;
+        } else {
+            // Admin / Super Admin sathi earliest active assignment.
+            const activeAssignments = assignees
+                .filter((assignee) => assignee.is_active !== false)
+                .map((assignee) => assignee.assigned_at)
+                .filter(Boolean)
+                .sort(
+                    (a, b) => new Date(a).getTime() - new Date(b).getTime()
+                );
+
+            assignmentDate = activeAssignments[0] || null;
+        }
+
+        // Unassigned own Private tasks sathi fallback.
+        assignmentDate =
+            assignmentDate ||
+            task.start_date ||
+            task.created_at;
+
+        if (!assignmentDate) {
+            continue;
+        }
+
+        // Calendar frontend la assignment date provide kara.
+        calendarTasks.push({
+            ...task,
+            calendar_assigned_at: assignmentDate,
+        });
+    }
+
+    return calendarTasks.sort((a, b) => {
+        return (
+            new Date(a.due_date).getTime() -
+            new Date(b.due_date).getTime()
+        );
+    });
+}
+
 
     // ========================================================
     // 20. DASHBOARD
