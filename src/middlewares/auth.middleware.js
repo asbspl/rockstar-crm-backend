@@ -73,12 +73,13 @@ function createAuthMiddleware(config) {
       const roles = await userModel.getRolesForUser(user.id);
       const permissions = await userModel.getPermissionsForUser(user.id);
 
-      req.auth = {
-        userId: String(user.id),
-        user,
-        roles,
-        permissions,
-      };
+req.auth = {
+  userId: String(user.id),
+  employeeId: user.employee_id ? Number(user.employee_id) : null,
+  user,
+  roles,
+  permissions,
+};
       return next();
     } catch (error) {
       return next(error);

@@ -9,6 +9,8 @@ const {
 
 const TaskController = require("../controllers/tasks.controller");
 
+const taskUpload = require("../middlewares/task-upload.middleware");
+
 // ============================================================
 // TASK MANAGEMENT ROUTES
 // ============================================================
@@ -103,6 +105,11 @@ router.get(
 
 router.post("/", TaskController.createTask);
 
+router.get(
+    "/employee-options",
+    TaskController.getEmployeeOptions
+);
+
 router.get("/:taskId", TaskController.getTaskById);
 
 router.put("/:taskId", TaskController.updateTask);
@@ -141,6 +148,16 @@ router.post(
     TaskController.createSubtask
 );
 
+router.put(
+    "/:taskId/subtasks/:subtaskId",
+    TaskController.updateSubtask
+);
+
+router.delete(
+    "/:taskId/subtasks/:subtaskId",
+    TaskController.deleteSubtask
+);
+
 router.patch(
     "/subtasks/:subtaskId",
     TaskController.toggleSubtask
@@ -172,11 +189,23 @@ router.delete(
 
 // ============================================================
 // ATTACHMENTS
-// IMPORTANT:
-// Add your existing upload middleware before addAttachment.
-// Example:
-// router.post("/:taskId/attachments", upload.single("file"),
-//     TaskController.addAttachment);
+// ============================================================
+
+router.post(
+    "/:taskId/attachments",
+    taskUpload.single("file"),
+    TaskController.addAttachment
+);
+
+router.get(
+    "/:taskId/attachments",
+    TaskController.getAttachments
+);
+
+router.delete(
+    "/attachments/:attachmentId",
+    TaskController.deleteAttachment
+);
 // ============================================================
 
 router.get(

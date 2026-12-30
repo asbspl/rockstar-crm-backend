@@ -172,6 +172,16 @@ async handle(res, callback, successMessage = "Success", statusCode = 200) {
     // GET /api/tasks/:taskId
     // ========================================================
 
+    getEmployeeOptions(req, res) {
+    return TaskController.handle(
+        res,
+        () => TaskService.getEmployeeOptions(
+            TaskController.getActor(req)
+        ),
+        "Employee options fetched successfully."
+    );
+},
+
     getTaskById(req, res) {
         return TaskController.handle(
             res,
@@ -227,7 +237,7 @@ async handle(res, callback, successMessage = "Success", statusCode = 200) {
             () => TaskService.updateStatus(
                 req.params.taskId,
                 req.body.status,
-                req.body.remarks,
+                req.body.remarks ?? req.body.completion_remarks,
                 TaskController.getActor(req)
             ),
             "Task status updated successfully."
@@ -307,6 +317,39 @@ async handle(res, callback, successMessage = "Success", statusCode = 200) {
     // 12. CREATE LIST
     // POST /api/tasks/lists
     // ========================================================
+
+        // ========================================================
+    // UPDATE SUBTASK
+    // PUT /api/tasks/:taskId/subtasks/:subtaskId
+    // ========================================================
+
+    updateSubtask(req, res) {
+        return TaskController.handle(
+            res,
+            () => TaskService.updateSubtask(
+                req.params.subtaskId,
+                req.body,
+                TaskController.getActor(req)
+            ),
+            "Subtask updated successfully."
+        );
+    },
+
+    // ========================================================
+    // DELETE SUBTASK
+    // DELETE /api/tasks/:taskId/subtasks/:subtaskId
+    // ========================================================
+
+    deleteSubtask(req, res) {
+        return TaskController.handle(
+            res,
+            () => TaskService.deleteSubtask(
+                req.params.subtaskId,
+                TaskController.getActor(req)
+            ),
+            "Subtask deleted successfully."
+        );
+    },
 
     createList(req, res) {
         return TaskController.handle(
@@ -440,30 +483,53 @@ async handle(res, callback, successMessage = "Success", statusCode = 200) {
     // POST /api/tasks/:taskId/attachments
     // ========================================================
 
-    addAttachment(req, res) {
-        return TaskController.handle(
-            res,
-            () => {
-                if (!req.file) {
-                    throw new Error("Please select a file to upload.");
-                }
 
-                return TaskService.addAttachment(
-                    {
-                        task_id: req.params.taskId,
-                        original_file_name: req.file.originalname,
-                        stored_file_name: req.file.filename,
-                        file_path: req.file.path,
-                        mime_type: req.file.mimetype,
-                        file_size: req.file.size,
-                    },
-                    TaskController.getActor(req)
-                );
-            },
-            "Attachment uploaded successfully.",
-            201
-        );
+    async addAttachment(req, res) {
+        try {
+            if (!req.file) {
+                throw new Error("Please select a file to upload.");
+            }
+
+            const result = await TaskService.addAttachment(
+                {
+                    task_id: req.params.taskId,
+                    original_file_name: req.file.originalname,
+                    stored_file_name: req.file.filename,
+                    file_path: `/uploads/tasks/${req.file.filename}`,
+                    mime_type: req.file.mimetype,
+                    file_size: req.file.size,
+                },
+                TaskController.getActor(req)
+            );
+
+            return res.status(201).json({
+                success: true,
+                message: "Attachment uploaded successfully.",
+                data: result,
+            });
+        } catch (error) {
+            if (req.file?.path) {
+                const fs = require("fs/promises");
+                await fs.unlink(req.file.path).catch(() => {});
+            }
+
+            console.error("Task Attachment Upload Error:", error);
+
+            const message = error.message || "Something went wrong.";
+            const status = message.includes("not found")
+                ? 404
+                : message.includes("not authorized") ||
+                  message.includes("permission")
+                    ? 403
+                    : 400;
+
+            return res.status(status).json({
+                success: false,
+                message,
+            });
+        }
     },
+
 
     // ========================================================
     // 21. GET ATTACHMENTS
