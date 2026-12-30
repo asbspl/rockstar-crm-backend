@@ -1,4 +1,6 @@
 const Order = require("../models/order.model");
+const fs = require("fs");
+const path = require("path");
 
 function sendError(res, error, fallback = "Order request failed.") {
     console.error("[Orders API Error]", {
@@ -98,6 +100,109 @@ async function saveDispatch(req, res) {
         return res.json({ success: true, message: "Dispatch details saved successfully.", data: order });
     } catch (error) {
         return sendError(res, error, "Unable to save dispatch details.");
+    }
+}
+
+async function saveDeliveryChallanPdf(req, res) {
+    try {
+        const order = await Order.getOrder(req.params.id);
+
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Order not found."
+            });
+        }
+
+        const pdfBuffer = req.body?.pdf;
+
+        if (!pdfBuffer) {
+            return res.status(400).json({
+                success: false,
+                message: "PDF data is required."
+            });
+        }
+
+        const buffer = Buffer.from(pdfBuffer, "base64");
+
+        if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid PDF file."
+            });
+        }
+
+        const directory = path.join(__dirname, "../../storage/delivery-challans");
+
+        fs.mkdirSync(directory, { recursive: true });
+
+        const safeName = String(order.dcsno || "DC")
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, "_");
+
+        const fileName = `Delivery Challan ${safeName}.pdf`;
+
+        fs.writeFileSync(
+            path.join(directory, `${order.id}.pdf`),
+            buffer
+        );
+
+        return res.json({
+            success: true,
+            fileName
+        });
+
+    } catch (error) {
+        return sendError(res, error, "Unable to save Delivery Challan PDF.");
+    }
+}
+
+
+async function getDeliveryChallanPdf(req, res) {
+    try {
+        const order = await Order.getOrder(req.params.id);
+
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Order not found."
+            });
+        }
+
+        const filePath = path.join(
+            __dirname,
+            "../../storage/delivery-challans",
+            `${order.id}.pdf`
+        );
+
+        if (!fs.existsSync(filePath)) {
+            return res.status(404).json({
+                success: false,
+                message: "Delivery Challan PDF not found."
+            });
+        }
+
+        const safeName = String(order.dcsno || "DC")
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, "_");
+
+        const fileName = `Delivery Challan ${safeName}.pdf`;
+
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader(
+            "Content-Disposition",
+            `inline; filename="${fileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+        );
+        res.setHeader("Cache-Control", "private, no-cache, no-store, must-revalidate");
+
+        return res.sendFile(filePath);
+
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            "Unable to open Delivery Challan PDF."
+        );
     }
 }
 
@@ -356,5 +461,16 @@ async function sendEmail(req, res) {
     }
 }
 
-
-module.exports = { getOrders, getOrder, createOrder, updateOrder, deleteOrder, updateOrderStatus, changeStatus: updateOrderStatus, saveDispatch, sendEmail };
+module.exports = {
+    getOrders,
+    getOrder,
+    createOrder,
+    updateOrder,
+    deleteOrder,
+    updateOrderStatus,
+    changeStatus: updateOrderStatus,
+    saveDispatch,
+    sendEmail,
+    saveDeliveryChallanPdf,
+    getDeliveryChallanPdf
+};

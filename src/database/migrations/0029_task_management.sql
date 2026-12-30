@@ -339,15 +339,19 @@ CREATE TABLE IF NOT EXISTS public.task_reminders (
 
     user_id BIGINT NOT NULL,
 
-    reminder_type VARCHAR(30) NOT NULL
-        CHECK (
-            reminder_type IN (
-                '1_day_before',
-                '1_hour_before',
-                '30_minutes_before',
-                'at_due_time'
-            )
-        ),
+
+reminder_type VARCHAR(30) NOT NULL
+    CHECK (
+        reminder_type IN (
+            '1_day_before',
+            '1_hour_before',
+            '30_minutes_before',
+            'at_due_time',
+            'task_start_today',
+            'task_due_today'
+        )
+    ),
+
 
     scheduled_at TIMESTAMPTZ NOT NULL,
 
@@ -462,24 +466,30 @@ CREATE TABLE IF NOT EXISTS public.task_notifications (
 
     task_id BIGINT,
 
-    notification_type VARCHAR(40) NOT NULL
-        CHECK (
-            notification_type IN (
-                'task_assigned',
-                'task_due_soon',
-                'task_overdue',
-                'task_reassigned',
-                'new_comment',
-                'task_completed',
-                'review_requested',
-                'task_sent_back',
-                'task_updated'
-            )
-        ),
+
+notification_type VARCHAR(40) NOT NULL
+    CHECK (
+        notification_type IN (
+            'task_assigned',
+            'task_due_soon',
+            'task_overdue',
+            'task_reassigned',
+            'new_comment',
+            'task_completed',
+            'review_requested',
+            'task_sent_back',
+            'task_updated',
+            'task_starting_today',
+            'task_due_tomorrow',
+            'task_due_today'
+        )
+    ),
+
 
     title VARCHAR(250) NOT NULL,
 
     message TEXT,
+    dedupe_key VARCHAR(200),
 
     is_read BOOLEAN NOT NULL DEFAULT FALSE,
 
@@ -495,6 +505,13 @@ CREATE TABLE IF NOT EXISTS public.task_notifications (
 
 CREATE INDEX IF NOT EXISTS idx_task_notifications_user
     ON public.task_notifications(user_id, is_read, created_at DESC);
+
+
+-- Prevent duplicate task notifications.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_notifications_dedupe_key
+    ON public.task_notifications(dedupe_key)
+    WHERE dedupe_key IS NOT NULL;
+
 
 
 -- ============================================================

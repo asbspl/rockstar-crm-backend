@@ -15,7 +15,12 @@ const cookieParser = require("cookie-parser");
 const createAuthMiddleware = require("./middlewares/auth.middleware");
 const { auditContextMiddleware } = require("./services/audit-context");
 const userModel = require("./models/user.model");
+const TaskModel = require("./models/task.model");
+const http = require("http");
 
+const {
+    initializeTaskNotificationSocket,
+} = require("./services/task-notification-socket");
 const app = express();
 app.use(cookieParser());
 
@@ -39,9 +44,9 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "25mb" }));
 
-app.use(express.urlencoded({ extended: false, limit: "1mb" }));
+app.use(express.urlencoded({ extended: false, limit: "25mb" }));
 
 const authenticateApiRequest = createAuthMiddleware(config);
 const routesWithOwnAuthentication = [
@@ -123,6 +128,45 @@ app.use(notFoundMiddleware);
 app.use(errorMiddleware);
 
 
+// ============================================================
+// TASK REMINDER SCHEDULER
+// ============================================================
+
+function startTaskReminderJob() {
+    let isRunning = false;
+    let isStopped = false;
+
+    const processReminders = async () => {
+        if (isRunning || isStopped) {
+            return;
+        }
+
+        isRunning = true;
+
+        try {
+            await TaskModel.processDueReminders();
+        } catch (error) {
+            console.error(
+                "Task reminder processing failed:",
+                error.message
+            );
+        } finally {
+            isRunning = false;
+        }
+    };
+
+    // Process pending reminders immediately on startup.
+    void processReminders();
+
+    // Check every 60 seconds.
+    const interval = setInterval(processReminders, 60 * 1000);
+
+    return () => {
+        isStopped = true;
+        clearInterval(interval);
+    };
+}
+
 
 async function start() {
   await pool.query("SELECT 1");
@@ -131,12 +175,19 @@ async function start() {
   await userModel.ensureRequiredPermissions();
   const stopDailyTaskReview =
   dailyTaskReviewService.startDailyTaskReviewJob();
-  const server = app.listen(config.port, () => {
-  });
+  const stopTaskReminder = startTaskReminderJob();
+const server = http.createServer(app);
+
+initializeTaskNotificationSocket(server, config);
+
+server.listen(config.port, () => {
+    console.log(`Rockstar CRM API running on port ${config.port}`);
+});
 
   const shutdown = () => {
     stopExpiryCleanup();
     stopHeartbeatMonitor();
+     stopTaskReminder();
     server.close(async () => {
       stopDailyTaskReview();
       await pool.end();

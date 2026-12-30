@@ -5,6 +5,17 @@ const orderUpload = require("../middlewares/orderUpload");
 const { authorizeModuleAction } = require("../middlewares/auth.middleware");
 
 // Keep the fixed paths before /:id.
+router.post(
+    "/:id/delivery-challan-pdf",
+    authorizeModuleAction("orders", "read"),
+    orderController.saveDeliveryChallanPdf
+);
+
+router.get(
+    "/:id/delivery-challan-pdf",
+    authorizeModuleAction("orders", "read"),
+    orderController.getDeliveryChallanPdf
+);
 router.get("/", authorizeModuleAction("orders", "read"), orderController.getOrders);
 router.post("/", authorizeModuleAction("orders", "create"), orderUpload, orderController.createOrder);
 router.patch("/:id/status", authorizeModuleAction("orders", "update"), orderController.updateOrderStatus);

@@ -466,13 +466,15 @@ static async canViewTask(task, actor) {
     // ========================================================
     // 1. CREATE TASK
     // ========================================================
+static async getEmployeeOptions(actor) {
+    this.requirePermission(actor, "tasks.reports.read");
 
-    static async getEmployeeOptions(actor) {
-    this.requireAnyPermission(actor, [
-        "tasks.create",
-        "tasks.assign",
-        "tasks.update"
-    ]);
+    if (
+        !this.isSuperAdmin(actor) &&
+        !this.getRoles(actor).includes("ADMIN")
+    ) {
+        throw new Error("You are not authorized to view employee reports.");
+    }
 
     return TaskModel.getEmployeeOptions();
 }
@@ -530,20 +532,18 @@ static async createTask(data, actor) {
         userId
     );
 
-    // Generate reminders.
-    if (task.due_date) {
-        const reminderUsers = new Set([userId]);
+// Generate reminders for assigned employees.
+if (task.due_date || task.start_date) {
+    const reminderUsers =
+        await TaskModel.getTaskReminderRecipients(task.id);
 
-        for (const employeeId of assigneeIds) {
-            reminderUsers.add(employeeId);
-        }
-
-        await this.createTaskReminders(
-            task.id,
-            [...reminderUsers],
-            task.due_date
-        );
-    }
+    await this.createTaskReminders(
+        task.id,
+        reminderUsers,
+        task.start_date,
+        task.due_date
+    );
+}
 
     return task;
 }
@@ -717,33 +717,38 @@ static async updateTask(taskId, data, actor) {
         }
     }
 
-    const updated = await TaskModel.updateTask(
+const updated = await TaskModel.updateTask(
+    task.id,
+    data,
+    userId
+);
+
+// Check whether reminder-related settings changed.
+const reminderSettingsChanged =
+    Object.prototype.hasOwnProperty.call(data, "start_date") ||
+    Object.prototype.hasOwnProperty.call(data, "due_date") ||
+    Object.prototype.hasOwnProperty.call(data, "assignee_ids");
+
+if (reminderSettingsChanged) {
+
+    // Reset old pending date reminders.
+    await TaskModel.resetTaskDateReminders(task.id);
+
+    // Get assigned employees' login user IDs.
+    const reminderUsers =
+        await TaskModel.getTaskReminderRecipients(task.id);
+
+    // Create reminders with updated dates.
+    await this.createTaskReminders(
         task.id,
-        data,
-        userId
-    );
-
-    if (
-        Object.prototype.hasOwnProperty.call(data, "due_date") &&
+        reminderUsers,
+        updated.start_date,
         updated.due_date
-    ) {
-        const assignees = await TaskModel.getAssignees(task.id);
-
-        const reminderUsers = new Set([
-            userId,
-            ...assignees.map((item) => Number(item.employee_id)),
-        ]);
-
-        await this.createTaskReminders(
-            task.id,
-            [...reminderUsers],
-            updated.due_date
-        );
-    }
-
-    return updated;
+    );
 }
 
+return updated;
+}
 
     // ========================================================
     // 6. DELETE TASK
@@ -1282,36 +1287,70 @@ if (data.visibility !== undefined && data.visibility !== null) {
     // ========================================================
     // 16. REMINDERS
     // ========================================================
+    static async createTaskReminders(
+        taskId,
+        userIds,
+        startDate,
+        dueDate
+    ) {
+        const now = new Date();
 
-    static async createTaskReminders(taskId, userIds, dueDate) {
-        const due = new Date(dueDate);
+        const reminderDefinitions = [];
 
-        if (Number.isNaN(due.getTime())) {
-            throw new Error("Invalid task due date.");
+        // Task starting today
+        if (startDate) {
+            const start = new Date(startDate);
+
+            if (Number.isNaN(start.getTime())) {
+                throw new Error("Invalid task start date.");
+            }
+
+            reminderDefinitions.push({
+                type: "task_start_today",
+                scheduledAt: start,
+            });
         }
 
-        const reminderOffsets = {
-            "1_day_before": 24 * 60 * 60 * 1000,
-            "1_hour_before": 60 * 60 * 1000,
-            "30_minutes_before": 30 * 60 * 1000,
-            "at_due_time": 0,
-        };
+        // Task due tomorrow and due today
+        if (dueDate) {
+            const due = new Date(dueDate);
 
-        for (const userId of userIds) {
-            for (const [type, offset] of Object.entries(reminderOffsets)) {
-                const scheduledAt = new Date(
-                    due.getTime() - offset
-                );
+            if (Number.isNaN(due.getTime())) {
+                throw new Error("Invalid task due date.");
+            }
 
-                if (scheduledAt <= new Date()) {
+            reminderDefinitions.push({
+                type: "1_day_before",
+                scheduledAt: new Date(
+                    due.getTime() - 24 * 60 * 60 * 1000
+                ),
+            });
+
+            reminderDefinitions.push({
+                type: "task_due_today",
+                scheduledAt: due,
+            });
+        }
+
+        const uniqueUserIds = [
+            ...new Set(
+                (userIds || [])
+                    .map(Number)
+                    .filter((id) => Number.isInteger(id) && id > 0)
+            ),
+        ];
+
+        for (const userId of uniqueUserIds) {
+            for (const reminder of reminderDefinitions) {
+                if (reminder.scheduledAt <= now) {
                     continue;
                 }
 
                 await TaskModel.createReminder({
                     task_id: taskId,
                     user_id: userId,
-                    reminder_type: type,
-                    scheduled_at: scheduledAt,
+                    reminder_type: reminder.type,
+                    scheduled_at: reminder.scheduledAt,
                 });
             }
         }
@@ -1540,22 +1579,31 @@ static async getCalendarTasks(startDate, endDate, actor) {
     // ========================================================
     // 20. DASHBOARD
     // ========================================================
+static async getDashboardSummary(actor) {
+    this.requirePermission(actor, "tasks.reports.read");
 
-    static async getDashboardSummary(actor) {
-        if (this.isAdmin(actor) || this.isManager(actor)) {
-            this.requirePermission(actor, "tasks.reports.read");
-
-            return TaskModel.getDashboardSummary();
-        }
-
-        this.requirePermission(actor, "tasks.read");
-
-const employeeId = await this.getEmployeeId(actor);
-
-return TaskModel.getDashboardSummary({
-    userId: employeeId,
-});
+    // SUPER_ADMIN: all reports data
+    if (this.isSuperAdmin(actor)) {
+        return TaskModel.getDashboardSummary();
     }
+
+    // ADMIN: all employee + admin data,
+    // excluding SUPER_ADMIN's own private unassigned tasks.
+    if (this.getRoles(actor).includes("ADMIN")) {
+        return TaskModel.getDashboardSummary({
+            excludeSuperAdmin: true,
+        });
+    }
+
+    // EMPLOYEE: own tasks only
+    this.requirePermission(actor, "tasks.read");
+
+    const employeeId = await this.getEmployeeId(actor);
+
+    return TaskModel.getDashboardSummary({
+        userId: employeeId,
+    });
+}
 
     // ========================================================
     // 21. REPORTS
@@ -1563,56 +1611,100 @@ return TaskModel.getDashboardSummary({
 static async getEmployeeReport(actor) {
     this.requirePermission(actor, "tasks.reports.read");
 
-    // SUPER_ADMIN can view all employees' reports.
     if (this.isSuperAdmin(actor)) {
         return TaskModel.getEmployeeTaskReport();
     }
 
-    // Normal employee can view only their own report.
+    if (this.getRoles(actor).includes("ADMIN")) {
+        return TaskModel.getEmployeeTaskReport();
+    }
+
     const employeeId = await this.getEmployeeId(actor);
 
     return TaskModel.getEmployeeTaskReport(employeeId);
 }
-
 static async getPriorityReport(actor) {
     this.requirePermission(actor, "tasks.reports.read");
 
-    // SUPER_ADMIN can view all priorities.
     if (this.isSuperAdmin(actor)) {
         return TaskModel.getPriorityReport();
     }
 
-    // Normal employee can view only their assigned tasks' priorities.
+    if (this.getRoles(actor).includes("ADMIN")) {
+        return TaskModel.getPriorityReport({
+            excludeSuperAdmin: true,
+        });
+    }
+
     const employeeId = await this.getEmployeeId(actor);
 
-    return TaskModel.getPriorityReport(employeeId);
+    return TaskModel.getPriorityReport({
+        employeeId,
+    });
 }
-
 static async getTaskReportData(filters, actor) {
     this.requirePermission(actor, "tasks.reports.read");
 
-    // SUPER_ADMIN can see all employees' tasks.
+    const selectedEmployeeId = filters.employeeId
+        ? Number(filters.employeeId)
+        : null;
+
+    if (
+        selectedEmployeeId !== null &&
+        (!Number.isInteger(selectedEmployeeId) || selectedEmployeeId <= 0)
+    ) {
+        throw new Error("Invalid employee selected.");
+    }
+
+    // SUPER ADMIN: all reports
     if (this.isSuperAdmin(actor)) {
         return TaskModel.getTasks({
             ...filters,
+            employeeId: selectedEmployeeId,
+            reportScope: "all",
             limit: 10000,
             offset: 0,
         });
     }
 
-    // Resolve logged-in employee from authenticated identity.
+    if (selectedEmployeeId !== null) {
+    const employees = await TaskModel.getEmployeeOptions();
+
+    const employeeExists = employees.some(
+        (employee) => Number(employee.id) === selectedEmployeeId
+    );
+
+    if (!employeeExists) {
+        throw new Error("Selected employee is not active or does not exist.");
+    }
+}
+
+    // ADMIN: own report + employee reports.
+    // Other ADMIN and SUPER_ADMIN-created tasks are excluded
+    // unless they are assigned to the selected employee.
+    if (this.getRoles(actor).includes("ADMIN")) {
+        return TaskModel.getTasks({
+            ...filters,
+            userId: this.getUserId(actor),
+            employeeId: selectedEmployeeId,
+            reportScope: "admin",
+            limit: 10000,
+            offset: 0,
+        });
+    }
+
+    // EMPLOYEE: existing behavior remains unchanged
     const employeeId = await this.getEmployeeId(actor);
 
-    // Employee can see only tasks assigned to them.
     return TaskModel.getTasks({
         ...filters,
         employeeId,
         listType: "team",
+        reportScope: "employee",
         limit: 10000,
         offset: 0,
     });
 }
-
     // ========================================================
     // 22. RECURRING TASK RULES
     // ========================================================
